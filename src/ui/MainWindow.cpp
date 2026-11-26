@@ -7,6 +7,7 @@
 #include "core/ModelineCatalog.h"
 #include "app/CrtGeometryProfile.h"
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -20,6 +21,8 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMap>
+#include <QNetworkInterface>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
@@ -28,6 +31,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -60,10 +64,22 @@ MainWindow::MainWindow(QWidget* parent)
     auto* connectionGroup = new QGroupBox(QStringLiteral("Connection"), central);
     auto* form = new QFormLayout(connectionGroup);
     hostEdit_ = new QLineEdit(connectionGroup);
+    hostEdit_->setObjectName(QStringLiteral("misterAddress"));
     hostEdit_->setPlaceholderText(QStringLiteral("192.168.1.50"));
     QSettings settings;
     hostEdit_->setText(settings.value(QStringLiteral("misterHost"), QStringLiteral("192.168.1.50")).toString());
     form->addRow(QStringLiteral("MiSTer address"), hostEdit_);
+    networkAdapter_ = new QComboBox(connectionGroup);
+    networkAdapter_->setObjectName(QStringLiteral("networkAdapter"));
+    networkAdapter_->setToolTip(QStringLiteral("Network interface for streaming and controller UDP traffic."));
+    form->addRow(QStringLiteral("Network Adapter"), networkAdapter_);
+    refreshNetworkAdapters();
+    connect(networkAdapter_, &QComboBox::currentIndexChanged, this, [this] {
+        QSettings().setValue(QStringLiteral("networkAdapter"), networkAdapter_->currentData());
+    });
+    auto* adapterRefresh = new QTimer(this);
+    connect(adapterRefresh, &QTimer::timeout, this, &MainWindow::refreshNetworkAdapters);
+    adapterRefresh->start(2000);
     audioCheck_ = new QCheckBox(QStringLiteral("Capture default output audio (48 kHz stereo)"), connectionGroup);
     audioCheck_->setChecked(settings.value(QStringLiteral("audio"), true).toBool());
     form->addRow(QString(), audioCheck_);
@@ -325,6 +341,7 @@ MainWindow::MainWindow(QWidget* parent)
         });
     connect(&streaming_, &StreamingCoordinator::streamConnecting, this,
         [this](bool audioEnabled) {
+            networkAdapter_->setEnabled(false);
             streamStatus_->setText(QStringLiteral("Stream: connecting..."));
             latencyStatus_->setText(QStringLiteral("Latency metrics: collecting..."));
             audioStatus_->setText(audioEnabled
@@ -497,7 +514,8 @@ void MainWindow::startStreaming()
     streaming_.startStreaming(
         hostEdit_->text().trimmed().toStdString(),
         audioCheck_->isChecked(), controllerCheck_->isChecked(),
-        mpvIpcEdit_->text().trimmed().toStdString(), gamepadCheck_->isChecked());
+        mpvIpcEdit_->text().trimmed().toStdString(), gamepadCheck_->isChecked(),
+        networkAdapter_->currentData().toString().toStdString());
 
     updateControls();
 }
@@ -529,10 +547,68 @@ void MainWindow::updateControls()
         !hostEdit_->text().trimmed().isEmpty());
     stopButton_->setEnabled(streaming);
     hostEdit_->setEnabled(!streaming);
+    networkAdapter_->setEnabled(!streaming);
     audioCheck_->setEnabled(!streaming);
     controllerCheck_->setEnabled(!streaming);
     gamepadCheck_->setEnabled(!streaming);
     mpvIpcEdit_->setEnabled(!streaming);
+}
+
+void MainWindow::refreshNetworkAdapters()
+{
+    if (networkAdapter_->view()->isVisible()) return;
+    const auto selection = networkAdapter_->count() == 0
+        ? QSettings().value(QStringLiteral("networkAdapter")).toString()
+        : networkAdapter_->currentData().toString();
+
+    const auto interfaces = QNetworkInterface::allInterfaces();
+    QMap<QString, QString> labels;
+    for (const auto& adapter : interfaces) {
+        const auto flags = adapter.flags();
+        if (flags.testFlag(QNetworkInterface::IsLoopBack)) continue;
+
+        const auto name = adapter.name();
+        auto description = adapter.humanReadableName();
+        if (description == name) description.clear();
+        if (description.isEmpty()) {
+            switch (adapter.type()) {
+            case QNetworkInterface::Ethernet: description = QStringLiteral("Ethernet"); break;
+            case QNetworkInterface::Wifi: description = QStringLiteral("Wi-Fi"); break;
+            case QNetworkInterface::Ppp: description = QStringLiteral("PPP"); break;
+            case QNetworkInterface::Virtual: description = QStringLiteral("Virtual"); break;
+            default: break;
+            }
+        }
+        QStringList addresses;
+        for (const auto& entry : adapter.addressEntries()) {
+            if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol)
+                addresses.push_back(entry.ip().toString());
+        }
+        addresses.sort();
+        auto label = name;
+        if (!description.isEmpty()) label += QStringLiteral(" (%1)").arg(description);
+        if (!addresses.isEmpty()) label += QStringLiteral(" · %1").arg(addresses.join(QStringLiteral(", ")));
+        if (!flags.testFlag(QNetworkInterface::IsUp)) label += QStringLiteral(" · down");
+        else if (!flags.testFlag(QNetworkInterface::IsRunning)) label += QStringLiteral(" · no active link");
+        else if (addresses.isEmpty()) label += QStringLiteral(" · no IPv4 address");
+        labels.insert(name, label);
+    }
+    if (!selection.isEmpty() && !labels.contains(selection))
+        labels.insert(selection, QStringLiteral("%1 (unavailable)").arg(selection));
+
+    bool unchanged = networkAdapter_->count() == labels.size() + 1;
+    int row = 1;
+    for (auto item = labels.cbegin(); unchanged && item != labels.cend(); ++item, ++row)
+        unchanged = networkAdapter_->itemData(row).toString() == item.key() &&
+            networkAdapter_->itemText(row) == item.value();
+    if (unchanged) return;
+
+    const QSignalBlocker blocker(networkAdapter_);
+    networkAdapter_->clear();
+    networkAdapter_->addItem(QStringLiteral("Automatic (system routing)"), QString{});
+    for (auto item = labels.cbegin(); item != labels.cend(); ++item)
+        networkAdapter_->addItem(item.value(), item.key());
+    networkAdapter_->setCurrentIndex(networkAdapter_->findData(selection));
 }
 
 void MainWindow::updateDiagnosticsVisibility()

@@ -2,7 +2,11 @@
 #include "app/CrtGeometryProfile.h"
 
 #include <QCheckBox>
+#include <QComboBox>
+#include <QFormLayout>
 #include <QLabel>
+#include <QLineEdit>
+#include <QNetworkInterface>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScreen>
@@ -21,6 +25,7 @@ class MainWindowTest final : public QObject {
     Q_OBJECT
 private slots:
     void resizeAndViewportProfiles();
+    void networkAdapterSelection();
 };
 
 void MainWindowTest::resizeAndViewportProfiles()
@@ -119,6 +124,88 @@ void MainWindowTest::resizeAndViewportProfiles()
     relocated->show();
     QApplication::processEvents();
     QVERIFY(relocated->screen()->availableGeometry().contains(relocated->frameGeometry()));
+}
+
+void MainWindowTest::networkAdapterSelection()
+{
+    QTemporaryDir state;
+    QVERIFY(state.isValid());
+    QCoreApplication::setOrganizationName("MiSTerCast-Test");
+    QCoreApplication::setApplicationName("MainWindowTest");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, state.path());
+    constexpr auto missing = "mc-test-missing";
+    const auto expectedAdapter = qEnvironmentVariable("MISTERCAST_TEST_ADAPTER");
+    QString selected;
+    {
+        const auto window = std::make_unique<MainWindow>();
+        auto* adapter = window->findChild<QComboBox*>("networkAdapter");
+        auto* host = window->findChild<QLineEdit*>("misterAddress");
+        QVERIFY(adapter && host);
+        QCOMPARE(adapter->currentIndex(), 0);
+        QCOMPARE(adapter->currentText(), "Automatic (system routing)");
+        QVERIFY(adapter->currentData().toString().isEmpty());
+
+        auto* form = qobject_cast<QFormLayout*>(adapter->parentWidget()->layout());
+        QVERIFY(form);
+        int addressRow = -1;
+        int adapterRow = -1;
+        QFormLayout::ItemRole role;
+        form->getWidgetPosition(host, &addressRow, &role);
+        form->getWidgetPosition(adapter, &adapterRow, &role);
+        QCOMPARE(adapterRow, addressRow + 1);
+        QCOMPARE(role, QFormLayout::FieldRole);
+        const auto* label = qobject_cast<QLabel*>(form->labelForField(adapter));
+        QVERIFY(label);
+        QCOMPARE(label->text(), "Network Adapter");
+
+        for (const auto& interface : QNetworkInterface::allInterfaces()) {
+            const auto index = adapter->findData(interface.name());
+            if (interface.flags().testFlag(QNetworkInterface::IsLoopBack)) {
+                QCOMPARE(index, -1);
+                continue;
+            }
+            QVERIFY(index > 0);
+            for (const auto& address : interface.addressEntries()) {
+                if (address.ip().protocol() == QAbstractSocket::IPv4Protocol)
+                    QVERIFY(adapter->itemText(index).contains(address.ip().toString()));
+            }
+        }
+        if (!expectedAdapter.isEmpty()) QVERIFY(adapter->findData(expectedAdapter) > 0);
+        if (adapter->count() > 1) {
+            adapter->setCurrentIndex(1);
+            selected = adapter->currentData().toString();
+            QVERIFY(QMetaObject::invokeMethod(window.get(), "refreshNetworkAdapters"));
+            QCOMPARE(adapter->currentData().toString(), selected);
+            QCOMPARE(QSettings().value("networkAdapter").toString(), selected);
+        }
+
+        auto* coordinator = window->findChild<StreamingCoordinator*>();
+        QVERIFY(coordinator);
+        coordinator->streamConnecting(false);
+        QVERIFY(!adapter->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(window.get(), "refreshNetworkAdapters"));
+        QVERIFY(!adapter->isEnabled());
+        coordinator->streamStopped();
+        QVERIFY(adapter->isEnabled());
+    }
+    if (!selected.isEmpty()) {
+        const auto restored = std::make_unique<MainWindow>();
+        QCOMPARE(restored->findChild<QComboBox*>("networkAdapter")->currentData().toString(), selected);
+    }
+    QSettings().setValue("networkAdapter", missing);
+    {
+        const auto restored = std::make_unique<MainWindow>();
+        auto* adapter = restored->findChild<QComboBox*>("networkAdapter");
+        QVERIFY(adapter);
+        QCOMPARE(adapter->currentData().toString(), missing);
+        QVERIFY(adapter->currentText().contains("(unavailable)"));
+        QVERIFY(QMetaObject::invokeMethod(restored.get(), "refreshNetworkAdapters"));
+        QCOMPARE(adapter->currentData().toString(), missing);
+        adapter->setCurrentIndex(0);
+    }
+    const auto automatic = std::make_unique<MainWindow>();
+    QCOMPARE(automatic->findChild<QComboBox*>("networkAdapter")->currentIndex(), 0);
 }
 
 QTEST_MAIN(MainWindowTest)

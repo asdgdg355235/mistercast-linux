@@ -4,6 +4,7 @@
 #include "core/FrameMailbox.h"
 #include "stream/StreamConfig.h"
 #include "stream/StreamDiagnostics.h"
+#include "net/UdpSocket.h"
 
 #include <QObject>
 
@@ -22,7 +23,7 @@ public:
         StreamConfig config);
 
     void run(std::stop_token stopToken);
-    std::function<void()> prepareInput;
+    std::function<bool(const UdpRoute&, std::string&)> prepareInput;
 
 signals:
     void started();

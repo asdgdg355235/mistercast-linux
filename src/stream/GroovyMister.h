@@ -2,6 +2,7 @@
 
 #include "core/Modeline.h"
 #include "core/StreamTypes.h"
+#include "net/UdpSocket.h"
 #include "stream/GroovyProtocolCodec.h"
 #include "stream/GroovyVideoEncoder.h"
 #include "stream/StreamTimingPolicy.h"
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -73,13 +75,18 @@ public:
     GroovyMister(const GroovyMister&) = delete;
     GroovyMister& operator=(const GroovyMister&) = delete;
 
+    using BeforeInit = std::function<bool(const UdpRoute&, std::string&)>;
     bool connect(
         const std::string& host,
         bool enableAudio,
         const Modeline& modeline,
         std::string& error,
-        std::uint16_t port = kDefaultPort);
+        std::uint16_t port = kDefaultPort,
+        const std::string& adapter = {},
+        const BeforeInit& beforeInit = {});
     void close();
+    [[nodiscard]] const UdpRoute& route() const { return route_; }
+    [[nodiscard]] std::string adapterError() const { return udpAdapterError(socket_, route_); }
 
     VideoSubmitResult sendFrame(
         std::span<const std::uint8_t> frame,
@@ -110,10 +117,11 @@ private:
     int sampleSocketQueue();
     void invalidateVideoHistory();
     void pollStatus();
-    std::uint64_t receiveStatus(std::chrono::milliseconds timeout);
+    std::uint64_t receiveStatus(std::chrono::milliseconds timeout, int* socketFailure = nullptr);
     bool parseStatus(
         std::span<const std::uint8_t, GroovyProtocolCodec::kStatusPacketSize> packet);
     int socket_{-1};
+    UdpRoute route_;
     
     bool connected_{};
     bool streamBroken_{};

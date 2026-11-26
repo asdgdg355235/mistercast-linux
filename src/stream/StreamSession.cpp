@@ -70,10 +70,14 @@ void StreamSession::run(std::stop_token stopToken)
 
     std::string error;
     if (stopToken.stop_requested()) { emit stopped(); return; }
-    if (prepareInput) prepareInput();
+    const auto beforeInit = [&](const UdpRoute& route, std::string& startError) {
+        if (stopToken.stop_requested()) return false;
+        return !prepareInput || prepareInput(route, startError);
+    };
     if (!transport.connect(
-            config_.host, config_.audioEnabled, config_.modeline, error)) {
-        emit failed(QString::fromStdString(error));
+            config_.host, config_.audioEnabled, config_.modeline, error,
+            GroovyMister::kDefaultPort, config_.networkAdapter, beforeInit)) {
+        if (!stopToken.stop_requested()) emit failed(QString::fromStdString(error));
         emit stopped();
 
         return;
@@ -101,6 +105,12 @@ void StreamSession::run(std::stop_token stopToken)
         return;
     }
 
+    const auto& route = transport.route();
+    const auto adapter = route.adapter.empty() ? "Automatic (system routing)" : route.adapter;
+    emit warning(QString::fromStdString("Network adapter: " + adapter + ". Video UDP " +
+        udpEndpoint(route.local) + " -> " + udpEndpoint(route.peer) +
+        (route.adapter.empty() ? ". CMD_INIT acknowledged." :
+            ". Device binding verified and CMD_INIT acknowledged.")));
     emit started();
 
     std::array<double, 120> dequeueAgesMs{};
@@ -122,6 +132,11 @@ void StreamSession::run(std::stop_token stopToken)
     std::uint64_t audioUnderflowFrames{};
     bool warnedCoreAudioDisabled = false;
 
+    const auto failTransport = [&](const std::string& message) {
+        const auto adapterError = transport.adapterError();
+        emit failed(QString::fromStdString(adapterError.empty() ? message : adapterError));
+    };
+
     const auto sendAudio = [&] {
         if (!config_.audioEnabled) {
             return true;
@@ -142,14 +157,23 @@ void StreamSession::run(std::stop_token stopToken)
             packet.begin() + static_cast<std::ptrdiff_t>(read), packet.end(), 0);
 
         if (!transport.sendAudio(packet, error)) {
-            emit failed(QString::fromStdString(error));
+            failTransport(error);
             return false;
         }
 
         return true;
     };
 
+    auto nextAdapterCheck = FrameMailbox::Clock::now();
     while (!stopToken.stop_requested()) {
+        if (!route.adapter.empty() && FrameMailbox::Clock::now() >= nextAdapterCheck) {
+            const auto adapterError = transport.adapterError();
+            if (!adapterError.empty()) {
+                emit failed(QString::fromStdString(adapterError));
+                break;
+            }
+            nextAdapterCheck = FrameMailbox::Clock::now() + std::chrono::seconds(1);
+        }
         const FpgaStatus fpgaStatus = transport.status();
         frameNumber = synchronizeFrameNumber(frameNumber, fpgaStatus.frame);
         const auto preflightStarted = FrameMailbox::Clock::now();
@@ -210,7 +234,7 @@ void StreamSession::run(std::stop_token stopToken)
         videoResult.timings.capacityWait += capacity.wait;
 
         if (videoResult.status == VideoSubmitStatus::Fatal) {
-            emit failed(QString::fromStdString(videoResult.error));
+            failTransport(videoResult.error);
 
             break;
         }

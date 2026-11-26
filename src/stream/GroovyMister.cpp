@@ -13,8 +13,6 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
-#include <netdb.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -25,11 +23,6 @@ namespace mistercast {
 namespace {
 
 constexpr std::uint8_t kCmdClose = 1;
-
-std::string socketError(const char* operation)
-{
-    return std::string(operation) + ": " + std::strerror(errno);
-}
 
 } // namespace
 
@@ -49,7 +42,9 @@ bool GroovyMister::connect(
     bool enableAudio,
     const Modeline& modeline,
     std::string& error,
-    std::uint16_t port)
+    std::uint16_t port,
+    const std::string& adapter,
+    const BeforeInit& beforeInit)
 {
     close();
     mode_ = modeline;
@@ -59,50 +54,12 @@ bool GroovyMister::connect(
             static_cast<double>(mode_.hTotal) / mode_.pixelClockMHz * 1000.0));
     frameDuration_ = lineDuration_ * mode_.vTotal / (mode_.interlaced ? 2 : 1);
 
-    addrinfo hints{};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_protocol = IPPROTO_UDP;
-
-    addrinfo* addresses = nullptr;
-
-    const auto service = std::to_string(port);
-    const int resolveResult = getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses);
-
-    if (resolveResult != 0) {
-        error = "Unable to resolve MiSTer host: " + std::string(gai_strerror(resolveResult));
-        return false;
-    }
-
-    for (auto* address = addresses; address != nullptr; address = address->ai_next) {
-        socket_ = ::socket(address->ai_family, address->ai_socktype | SOCK_CLOEXEC, address->ai_protocol);
-        if (socket_ < 0) {
-            continue;
-        }
-        if (::connect(socket_, address->ai_addr, address->ai_addrlen) == 0) {
-            break;
-        }
-        ::close(socket_);
-        socket_ = -1;
-    }
-
-    freeaddrinfo(addresses);
-
-    if (socket_ < 0) {
-        error = socketError("Unable to connect UDP socket");
-        return false;
-    }
-
-    int flags = fcntl(socket_, F_GETFL, 0);
-    if (flags < 0 || fcntl(socket_, F_SETFL, flags | O_NONBLOCK) < 0) {
-        error = socketError("Unable to make UDP socket nonblocking");
-        close();
-        return false;
-    }
+    socket_ = openRoutedUdp(host, port, adapter, route_, error);
+    if (socket_ < 0) return false;
 
     int sendBuffer = 2 * 1024 * 1024;
     if (setsockopt(socket_, SOL_SOCKET, SO_SNDBUF, &sendBuffer, sizeof(sendBuffer)) < 0) {
-        error = socketError("Unable to configure UDP send buffer");
+        error = udpSocketError("Unable to configure UDP send buffer", {}, errno);
         close();
         return false;
     }
@@ -113,15 +70,28 @@ bool GroovyMister::connect(
     audioEnabled_ = enableAudio;
     streamBroken_ = false;
 
+    // The receiver reads the controller registration as part of CMD_INIT.
+    if (beforeInit && !beforeInit(route_, error)) {
+        close();
+        return false;
+    }
+
     const auto initCommand = GroovyProtocolCodec::makeInitCommand(enableAudio);
     if (!sendCommand(initCommand, error)) {
         close();
         return false;
     }
 
-    const auto ackTime = receiveStatus(std::chrono::milliseconds(60));
+    int socketFailure = 0;
+    const auto ackTime = receiveStatus(std::chrono::milliseconds(60), &socketFailure);
     if (ackTime == 0) {
-        error = "MiSTer did not acknowledge CMD_INIT within 60 ms";
+        error = socketFailure == 0 ? "MiSTer did not acknowledge CMD_INIT within 60 ms" :
+            udpSocketError("Unable to receive MiSTer CMD_INIT acknowledgement", adapter, socketFailure);
+        if (!adapter.empty()) {
+            error += " on " + adapter + " (" + udpEndpoint(route_.local) + " -> " +
+                udpEndpoint(route_.peer) + "). Device binding was verified. "
+                "Check MiSTer reachability, policy routing and firewall or VPN LAN filtering.";
+        }
         close();
         return false;
     }
@@ -151,6 +121,7 @@ void GroovyMister::close()
     }
 
     socket_ = -1;
+    route_ = {};
     connected_ = false;
     streamBroken_ = false;
     audioEnabled_ = false;
@@ -412,7 +383,7 @@ bool GroovyMister::sendCommand(std::span<const std::uint8_t> command, std::strin
             continue;
         }
 
-        error = socketError("Unable to send Groovy_MiSTer command");
+        error = udpSocketError("Unable to send Groovy_MiSTer command", route_.adapter, errno);
 
         if (result < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
             streamBroken_ = true;
@@ -521,7 +492,7 @@ bool GroovyMister::sendPayload(
 
         streamBroken_ = true;
 
-        error = socketError("Unable to submit UDP frame payload");
+        error = udpSocketError("Unable to submit UDP frame payload", route_.adapter, errno);
 
         return false;
     }
@@ -581,7 +552,7 @@ int GroovyMister::sampleSocketQueue()
     return queuedBytes;
 }
 
-std::uint64_t GroovyMister::receiveStatus(std::chrono::milliseconds timeout)
+std::uint64_t GroovyMister::receiveStatus(std::chrono::milliseconds timeout, int* socketFailure)
 {
     if (socket_ < 0) {
         return 0;
@@ -593,7 +564,9 @@ std::uint64_t GroovyMister::receiveStatus(std::chrono::milliseconds timeout)
 
     const int timeoutValue = static_cast<int>(timeout.count());
     
-    if (::poll(&descriptor, 1, timeoutValue) <= 0) {
+    const int ready = ::poll(&descriptor, 1, timeoutValue);
+    if (ready <= 0) {
+        if (socketFailure && ready < 0 && errno != EINTR) *socketFailure = errno;
         return 0;
     }
 
@@ -622,6 +595,8 @@ std::uint64_t GroovyMister::receiveStatus(std::chrono::milliseconds timeout)
             continue;
         }
 
+        if (socketFailure && received < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+            errno != EINTR) *socketFailure = errno;
         break;
     }
 

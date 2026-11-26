@@ -48,6 +48,24 @@ Use `./build/mistercast --tone 192.168.1.50` to include a 440 Hz test tone. Netw
 
 Run `./build/mistercast`, choose **Select Desktop Source**, and approve a monitor or window in the compositor portal. Enter the MiSTer address and start streaming. With diagnostics enabled, the GUI reports the median, p95, and maximum age since PipeWire dequeue for newly captured frames, plus the number of output frames that reused an unchanged capture. Capture processing, preflight-ready wait, compression, UDP-capacity wait, and socket-submission time are also reported. Frame age and the component timings are complementary measurements and should not be added together.
 
+### Network adapter selection
+
+In **Connection**, open **Network Adapter** below **MiSTer address**. The default, **Automatic (system routing)**, uses Linux routing. To use an Ethernet connection while a VPN is active, select the Ethernet interface by its system name & IPv4 address. Stop the stream before changing adapters. MiSTerCast saves the selection & shows a missing interface as unavailable on the next launch. Select **Automatic (system routing)** or another adapter to continue.
+
+An explicit adapter binds both UDP sockets to the same Linux interface. Video, audio & FPGA status use port `32100`. Controller registration uses port `32101` & the same local IPv4 address, with a separate local port assigned by Linux. The status log shows both endpoints & when MiSTerCast receives the stream acknowledgement or the first valid controller snapshot. If the link goes down or loses the bound IPv4 address, the stream stops. Restart streaming after the link returns so Groovy_MiSTer can record the new controller endpoint during initialization. Groovy_MiSTer's UDP server reads one queued registration per `CMD_INIT`. If the log still shows no controller snapshots after restarting the stream, check the Groovy_MiSTer [input diagnostics](docs/linux-gamepads.md#diagnostics) for a stale registration.
+
+Linux 5.7 or later allows an unprivileged process to bind a new, unbound UDP socket to a device. Older kernels that restrict `SO_BINDTODEVICE` require `CAP_NET_RAW` for this operation. [Linux kernel change](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=c427bfec18f2) MiSTerCast needs no added capability on a current kernel that permits the bind. A VPN can still block LAN packets with a routing rule, firewall or kill switch. Check whether the VPN allows local network access if initialization times out after device binding.
+
+Substitute your MiSTer IPv4 address & selected interface in these commands.
+
+```bash
+ip -br -4 addr
+ip rule show
+ip -4 route get 192.168.1.2 oif enp6s0 ipproto udp dport 32100
+ip -4 route get 192.168.1.2 oif enp6s0 ipproto udp dport 32101
+sudo tcpdump -ni enp6s0 'host 192.168.1.2 and (udp port 32100 or udp port 32101)'
+```
+
 ### ICC color correction
 
 In **Connection**, select an absolute `.icc` or `.icm` path below **mpv IPC

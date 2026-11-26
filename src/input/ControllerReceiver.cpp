@@ -2,14 +2,13 @@
 #include "input/ControllerInput.h"
 #include "input/MpvIpc.h"
 #include "input/VirtualGamepad.h"
+#include "net/UdpSocket.h"
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <cstring>
-#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -34,7 +33,7 @@ void ControllerReceiver::stop()
 }
 bool ControllerReceiver::start(const std::string& host, const std::string& path,
                                Warning report, std::string& error, std::uint16_t port,
-                               bool systemGamepads, double blitsPerSecond)
+                               bool systemGamepads, double blitsPerSecond, const UdpRoute* mediaRoute)
 {
     stop();
     error.clear();
@@ -42,29 +41,15 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
         error = "mpv IPC requires an absolute socket path shorter than 108 bytes";
         return false;
     }
-    addrinfo hints{}, *addresses = nullptr;
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    const int result = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &addresses);
-    if (result) { error = "UDP registration failed: " + std::string(gai_strerror(result)); return false; }
-    Socket udp;
-    int failure = 0;
-    for (auto* a = addresses; a; a = a->ai_next) {
-        udp.fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
-        if (udp.fd >= 0 && ::connect(udp.fd, a->ai_addr, a->ai_addrlen) == 0) break;
-        failure = errno;
-        if (udp.fd >= 0) ::close(udp.fd);
-        udp.fd = -1;
+    UdpRoute route;
+    // Keep the receiver unconnected so wrong-source packets can be counted.
+    // The connected probe checks the route without sending a packet.
+    {
+        Socket probe{openRoutedUdp(host, port, {}, route, error, mediaRoute)};
+        if (probe.fd < 0) return false;
     }
-    freeaddrinfo(addresses);
-    if (udp.fd < 0) { error = "UDP socket setup failed: " + std::string(std::strerror(failure)); return false; }
-    // flock ownership survives neither close nor process exit. Keep the regular
-    // lock file in place: unlinking it would permit two owners on different inodes.
-    sockaddr_in peer{};
-    socklen_t peerLength = sizeof(peer);
-    if (::getpeername(udp.fd, reinterpret_cast<sockaddr*>(&peer), &peerLength) < 0) {
-        error = "Cannot inspect controller peer"; return false;
-    }
+    const auto& peer = route.peer;
+    // Keep the lock file in place so concurrent receivers use the same inode.
     const auto lockName = "/tmp/mistercast-input-" + std::to_string(peer.sin_addr.s_addr) + "-" + std::to_string(port) + ".lock";
     Socket ownership{::open(lockName.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)};
     struct stat lockStat{};
@@ -80,40 +65,30 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
         error = "Controller endpoint already owned by another receiver, or lock failed: " + std::string(std::strerror(errno));
         return false;
     }
-    // Discover the routed local interface using connect(), then bind a receive
-    // socket to that address. recvfrom lets diagnostics count wrong endpoints
-    // rather than hiding them in the connected-UDP kernel filter.
-    sockaddr_in route{};
-    socklen_t routeLength = sizeof(route);
-    if (::getsockname(udp.fd, reinterpret_cast<sockaddr*>(&route), &routeLength) < 0) {
-        error = "Cannot inspect controller route"; return false;
-    }
-    ::close(udp.fd);
-    udp.fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
-    route.sin_port = 0;
-    if (udp.fd < 0 || ::bind(udp.fd, reinterpret_cast<sockaddr*>(&route), sizeof(route)) < 0) {
-        error = "Cannot bind controller receive interface: " + std::string(std::strerror(errno)); return false;
-    }
+    Socket udp{openBoundUdp(route, error)};
+    if (udp.fd < 0) return false;
     // Register once before CMD_INIT. Legacy servers consume just the first
     // byte of this datagram. mpv keeps the original one-byte request.
     constexpr std::array<std::uint8_t, 1> legacyRegistration{0};
     const std::span<const std::uint8_t> registration = systemGamepads
         ? std::span<const std::uint8_t>(TriggerRegistration)
         : std::span<const std::uint8_t>(legacyRegistration);
-    if (::sendto(udp.fd, registration.data(), registration.size(), MSG_NOSIGNAL,
-                 reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) != static_cast<ssize_t>(registration.size())) {
-        error = "UDP registration failed: " + std::string(std::strerror(errno));
+    const auto sent = ::sendto(udp.fd, registration.data(), registration.size(), MSG_NOSIGNAL,
+        reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+    if (sent != static_cast<ssize_t>(registration.size())) {
+        error = udpSocketError("UDP controller registration failed", route.adapter, sent < 0 ? errno : EIO);
         return false;
     }
-    sockaddr_in local{};
-    socklen_t length = sizeof(local);
-    if (::getsockname(udp.fd, reinterpret_cast<sockaddr*>(&local), &length) < 0) {
-        error = "UDP endpoint lookup failed: " + std::string(std::strerror(errno));
-        return false;
+    const auto endpoint = udpEndpoint(route.local) + " -> " + udpEndpoint(peer) +
+        (route.adapter.empty() ? "" : " via " + route.adapter);
+    if (report) {
+        report("Controller UDP " + endpoint + ". Registration sent, awaiting a valid snapshot.");
     }
-    const auto endpoint = std::string(::inet_ntoa(local.sin_addr)) + ":" + std::to_string(ntohs(local.sin_port)) + " peer " + host + ":" + std::to_string(port);
+    const auto gamepadEndpoint = udpEndpoint(route.local) + " peer " + host + ":" + std::to_string(port);
     try {
-        thread_ = std::jthread([this, fd = udp.fd, owner = ownership.fd, path, endpoint, systemGamepads, blitsPerSecond, peer, report = std::move(report)](std::stop_token stop) {
+        thread_ = std::jthread([this, fd = udp.fd, owner = ownership.fd, path, endpoint,
+                               gamepadEndpoint, systemGamepads, blitsPerSecond, peer,
+                               report = std::move(report)](std::stop_token stop) {
             Socket socket{fd};
             Socket ownerSocket{owner};
             ControllerInput input;
@@ -127,13 +102,13 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
             auto nextSummary = lastValid + ControllerInput::InputTimeout;
             auto nextError = Clock::time_point{};
             std::uint64_t raw = 0, valid = 0, stale = 0, malformed = 0, unexpected = 0, other = 0, transitions = 0, commands = 0;
-            auto notify = [&](const std::string& text) { if (report) report(text + "; UDP local port " + endpoint); };
+            auto notify = [&](const std::string& text) { if (report) report(text + " (Controller UDP " + endpoint + ")"); };
             auto ipcFailure = [&](const std::string& text, Clock::time_point now) {
                 ipc.close(); opened = ready = false; input.suppressHeld();
                 retry = now + std::chrono::seconds(1);
                 if (now >= nextError) { notify(text); nextError = now + std::chrono::seconds(5); }
             };
-            if (systemGamepads) notify("Controller registration sent; peer IP/port validated on receipt; receipt unconfirmed; watchdog_ms=" +
+            if (systemGamepads) notify("Controller watchdog_ms=" +
                 std::to_string(controllerTimeout(blitsPerSecond).count()));
             auto resetPads = [&](const std::string& reason) {
                 for (auto& pad : pads) pad.close();
@@ -154,7 +129,7 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
                     if (!pad.exists()) {
                         if (now < deviceRetry[slot]) continue;
                         std::string error;
-                        if (!pad.create(slot, packet.analog, endpoint, error)) {
+                        if (!pad.create(slot, packet.analog, gamepadEndpoint, error)) {
                             notify(error + "; valid input present; retry in 5 seconds");
                             deviceRetry[slot] = now + std::chrono::seconds(5);
                             continue;
@@ -205,7 +180,7 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
                     ++raw;
                     if (sender.sin_addr.s_addr != peer.sin_addr.s_addr || sender.sin_port != peer.sin_port) {
                         if (++unexpected == 1) notify("Rejected traffic from unexpected endpoint " +
-                            std::string(::inet_ntoa(sender.sin_addr)) + ":" + std::to_string(ntohs(sender.sin_port)));
+                            udpEndpoint(sender));
                         continue;
                     }
                     if (n == 37 || n == 41) { ++other; continue; }
@@ -238,11 +213,16 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
                         " unexpected=" + std::to_string(unexpected) + " ps2=" + std::to_string(other) + " transitions=" + std::to_string(transitions) +
                         " commands=" + std::to_string(commands) + " last_valid_age_ms=" +
                         std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now-lastValid).count()) +
-                        (raw == 0 ? "; registration receipt unconfirmed; check network filtering or restart stream to initialize registration" : ""));
+                        (valid == 0 ? "; registration receipt unconfirmed; check network filtering or restart stream to initialize registration" : ""));
                     nextSummary = now + ControllerInput::InputTimeout;
                 }
                 pollfd event{socket.fd, POLLIN, 0};
-                if (::poll(&event, 1, 10) < 0 && errno != EINTR && now >= nextError) {
+                const int polled = ::poll(&event, 1, 10);
+                if (event.revents & POLLNVAL) {
+                    notify("Controller UDP socket is invalid");
+                    return;
+                }
+                if (polled < 0 && errno != EINTR && now >= nextError) {
                     notify("UDP socket poll failed: " + std::string(std::strerror(errno)));
                     nextError = now + std::chrono::seconds(5);
                 }

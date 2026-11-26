@@ -15,6 +15,7 @@ struct StreamConfig {
     bool controllerEnabled{};
     std::string mpvIpcPath;
     bool systemGamepads{};
+    std::string networkAdapter{};
 };
 
 } // namespace mistercast

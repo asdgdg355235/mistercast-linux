@@ -26,7 +26,7 @@ public:
     void selectSource();
     void startStreaming(std::string host, bool audioEnabled,
                         bool controllerEnabled = false, std::string mpvIpcPath = {},
-                        bool systemGamepads = false);
+                        bool systemGamepads = false, std::string networkAdapter = {});
     void stopStreaming();
     void setGamepadSlots(unsigned mask) { controller_.setGamepadSlots(mask); }
     void shutdown();

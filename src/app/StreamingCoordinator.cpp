@@ -126,7 +126,8 @@ void StreamingCoordinator::selectSource()
 }
 
 void StreamingCoordinator::startStreaming(std::string host, bool audioEnabled,
-                                          bool controllerEnabled, std::string mpvIpcPath, bool systemGamepads)
+                                          bool controllerEnabled, std::string mpvIpcPath, bool systemGamepads,
+                                          std::string networkAdapter)
 {
     if (!sourceReady_ || controller_.running() || !resolveOutput()) {
         return;
@@ -134,7 +135,7 @@ void StreamingCoordinator::startStreaming(std::string host, bool audioEnabled,
 
     beginStreaming({
         std::move(host), audioEnabled, outputMode_, modeEpoch_,
-        controllerEnabled, std::move(mpvIpcPath), systemGamepads,
+        controllerEnabled, std::move(mpvIpcPath), systemGamepads, std::move(networkAdapter),
     });
 }
 

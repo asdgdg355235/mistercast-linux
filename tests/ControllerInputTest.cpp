@@ -313,7 +313,9 @@ void receiverTests()
     check(!readable(mpv.fd.value, 100), "connected to wrong socket");
     receiver.stop();
     std::lock_guard lock(mutex);
-    check(warnings.size() == 1, "missing socket warning count");
+    check(warnings.size() == 2 &&
+        warnings.front().find("Registration sent, awaiting a valid snapshot") != std::string::npos &&
+        warnings.back().find("mpv IPC disconnected") != std::string::npos, "registration and missing IPC diagnostics");
 }
 } // namespace
 int main(int argc, char** argv)

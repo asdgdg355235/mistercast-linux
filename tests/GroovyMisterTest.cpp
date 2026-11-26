@@ -191,7 +191,7 @@ void GroovyMisterTest::lz4InterlacedProtocolAndAckCoherence()
 
     GroovyMister transport;
     std::string error;
-    QVERIFY2(transport.connect("127.0.0.1", true, mode, error, port), error.c_str());
+    QVERIFY2(transport.connect("127.0.0.1", true, mode, error, port, "lo"), error.c_str());
     const auto capacity = transport.prepareFrame();
     QVERIFY2(capacity.ready, capacity.warning.c_str());
     std::vector<std::uint8_t> frame(mode.payloadBytes());

@@ -39,17 +39,24 @@ bool StreamController::start(StreamConfig config)
     const auto inputConfig = config;
     session_ = std::make_unique<StreamSession>(
         mailbox_, audioCapture_, std::move(config));
-    session_->prepareInput = [this, generation, inputConfig] {
-        if (!inputConfig.controllerEnabled && !inputConfig.systemGamepads) return;
-        std::string error;
+    session_->prepareInput = [this, generation, inputConfig](const UdpRoute& route, std::string& error) {
+        if (!inputConfig.controllerEnabled && !inputConfig.systemGamepads) return true;
         const auto report = [this, generation](const std::string& message) {
             QMetaObject::invokeMethod(this, [this, generation, message] {
                 if (generation == sessionGeneration_) emit warning(QString::fromStdString(message));
             }, Qt::QueuedConnection);
         };
-        if (!controllerInput_.start(inputConfig.host, inputConfig.mpvIpcPath, report, error,
-                ControllerReceiver::Port, inputConfig.systemGamepads, inputConfig.modeline.cadenceHz()))
-            report(error);
+        const auto* explicitRoute = route.adapter.empty() ? nullptr : &route;
+        if (controllerInput_.start(inputConfig.host, inputConfig.mpvIpcPath, report, error,
+                ControllerReceiver::Port, inputConfig.systemGamepads, inputConfig.modeline.cadenceHz(),
+                explicitRoute)) return true;
+
+        if (explicitRoute) {
+            error = "Controller forwarding on " + route.adapter + " failed. " + error;
+            return false;
+        }
+        report(error);
+        return true;
     };
 
     // Only an atomic activation flag crosses into the streaming thread.
@@ -92,6 +99,9 @@ bool StreamController::start(StreamConfig config)
                 emit fpgaDiagnostics(snapshot);
             }
         }, Qt::QueuedConnection);
+    connect(session_.get(), &StreamSession::stopped, this, [this] {
+        controllerInput_.stop();
+    }, Qt::DirectConnection);
     connect(session_.get(), &StreamSession::stopped, this, [this, generation] {
         if (generation == sessionGeneration_) {
             running_ = false;
@@ -102,9 +112,8 @@ bool StreamController::start(StreamConfig config)
     auto* session = session_.get();
 
     thread_ = std::make_unique<std::jthread>(
-        [this, session](std::stop_token stopToken) {
+        [session](std::stop_token stopToken) {
             session->run(stopToken);
-            controllerInput_.stop();
         });
 
     return true;

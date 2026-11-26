@@ -29,6 +29,9 @@ public:
 protected:
     void closeEvent(QCloseEvent* event) override;
 
+private slots:
+    void refreshNetworkAdapters();
+
 private:
     void selectSource();
     void startStreaming();
@@ -57,6 +60,7 @@ private:
     QLabel* viewportSummary_{};
 
     QLineEdit* hostEdit_{};
+    QComboBox* networkAdapter_{};
     QCheckBox* audioCheck_{};
     QCheckBox* controllerCheck_{};
     QCheckBox* gamepadCheck_{};

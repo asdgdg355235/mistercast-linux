@@ -3,6 +3,7 @@
 #include "core/FrameProcessor.h"
 #include "core/ScalingExecutor.h"
 #include "core/CrtModeline.h"
+#include "input/ControllerInput.h"
 #include "stream/GroovyMister.h"
 #include "stream/StreamController.h"
 
@@ -11,6 +12,8 @@
 
 #include <arpa/inet.h>
 #include <cstring>
+#include <filesystem>
+#include <net/if.h>
 #include <lz4.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -19,6 +22,26 @@
 using namespace mistercast;
 
 namespace {
+
+std::atomic_bool adapterMissing{};
+std::atomic_bool rejectRegistration{};
+std::atomic_int mediaBinding{};
+std::atomic_int controllerBinding{};
+std::atomic_int controllerBindingAtInit{};
+
+int loopbackBinding(int fd)
+{
+    char name[IF_NAMESIZE]{};
+    socklen_t length = sizeof(name);
+    if (getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, &length) < 0) return -1;
+    return std::strcmp(name, "lo") == 0 ? 1 : 0;
+}
+
+auto openDescriptorCount()
+{
+    return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
+                         std::filesystem::directory_iterator{});
+}
 
 Modeline generate(const char* profile, int width, int height, double cadence, CrtScan scan)
 {
@@ -51,6 +74,8 @@ public:
             reinterpret_cast<sockaddr*>(&peer_), &length);
         return bytes > 0 ? std::span(packet_).first(bytes) : std::span<const std::uint8_t>{};
     }
+
+    sockaddr_in peer() const { return peer_; }
 
     void receiveMode(const Modeline& mode)
     {
@@ -100,9 +125,9 @@ public:
         return field;
     }
 
-    bool receiveClose()
+    bool receiveClose(int maximumPackets = 32)
     {
-        for (int packets = 0; packets < 32; ++packets) {
+        for (int packets = 0; packets < maximumPackets; ++packets) {
             const auto packet = receive();
             if (packet.empty()) {
                 return false;
@@ -151,11 +176,44 @@ void publish(FrameMailbox& mailbox, const Modeline& mode, ModeEpoch epoch,
 
 } // namespace
 
+extern "C" unsigned __real_if_nametoindex(const char* name);
+extern "C" unsigned __wrap_if_nametoindex(const char* name)
+{
+    return adapterMissing && std::strcmp(name, "lo") == 0 ? 0 : __real_if_nametoindex(name);
+}
+
+extern "C" ssize_t __real_send(int fd, const void* bytes, size_t length, int flags);
+extern "C" ssize_t __wrap_send(int fd, const void* bytes, size_t length, int flags)
+{
+    if (length == 5 && static_cast<const std::uint8_t*>(bytes)[0] == 2) {
+        mediaBinding = loopbackBinding(fd);
+        controllerBindingAtInit = controllerBinding.load();
+    }
+    return __real_send(fd, bytes, length, flags);
+}
+
+extern "C" ssize_t __real_sendto(int fd, const void* bytes, size_t length, int flags,
+                                 const sockaddr* address, socklen_t size);
+extern "C" ssize_t __wrap_sendto(int fd, const void* bytes, size_t length, int flags,
+                                 const sockaddr* address, socklen_t size)
+{
+    if (address && size >= sizeof(sockaddr_in) && address->sa_family == AF_INET &&
+        reinterpret_cast<const sockaddr_in*>(address)->sin_port == htons(ControllerReceiver::Port)) {
+        controllerBinding = loopbackBinding(fd);
+        if (rejectRegistration) {
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return __real_sendto(fd, bytes, length, flags, address, size);
+}
+
 class CrtStreamTest : public QObject {
     Q_OBJECT
 
 private slots:
     void restartWithGeneratedGeometry();
+    void networkAdapterLifecycle();
 };
 
 void CrtStreamTest::restartWithGeneratedGeometry()
@@ -181,6 +239,7 @@ void CrtStreamTest::restartWithGeneratedGeometry()
     publish(*mailbox, ntsc, oldEpoch);
     QVERIFY(controller.start({"127.0.0.1", false, ntsc, oldEpoch, false, {}, false}));
     receiver.receiveMode(ntsc);
+    QCOMPARE(mediaBinding.load(), 0);
     QCOMPARE(receiver.receiveField(ntsc, true), 0);
     controller.stop();
     QVERIFY(receiver.receiveClose());
@@ -227,6 +286,111 @@ void CrtStreamTest::restartWithGeneratedGeometry()
     AudioFrameCadence palPacing(pal);
     QCOMPARE(ntscPacing.next(), 800);
     QCOMPARE(palPacing.next(), 960);
+}
+
+void CrtStreamTest::networkAdapterLifecycle()
+{
+    const auto makeListener = [](std::uint16_t port) {
+        const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+        if (fd < 0) return -1;
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(port);
+        if (bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) return fd;
+        close(fd);
+        return -1;
+    };
+    const int video = makeListener(GroovyMister::kDefaultPort);
+    QVERIFY(video >= 0);
+    const auto closeVideo = qScopeGuard([video] { close(video); });
+    const int input = makeListener(ControllerReceiver::Port);
+    QVERIFY(input >= 0);
+    const auto closeInput = qScopeGuard([input] { close(input); });
+    const int impostor = makeListener(0);
+    QVERIFY(impostor >= 0);
+    const auto closeImpostor = qScopeGuard([impostor] { close(impostor); });
+    const auto resetMocks = qScopeGuard([] { adapterMissing = false; rejectRegistration = false; });
+
+    LoopbackReceiver media(video);
+    LoopbackReceiver controllerPackets(input);
+    auto mailbox = std::make_unique<FrameMailbox>();
+    PipeWireAudioCapture audio;
+    StreamController worker(*mailbox, audio);
+    const auto mode = generate("ntsc", 320, 240, 60.0, CrtScan::Progressive);
+    const ModeEpoch epoch{1};
+    const auto initialDescriptorCount = openDescriptorCount();
+    StreamConfig config{"127.0.0.1", false, mode, epoch, false, {}, true, "mc-test-missing"};
+    QSignalSpy started(&worker, &StreamController::started);
+    QSignalSpy failed(&worker, &StreamController::failed);
+    QSignalSpy warnings(&worker, &StreamController::warning);
+    publish(*mailbox, mode, epoch);
+
+    QVERIFY(worker.start(config));
+    QTRY_COMPARE(failed.size(), 1);
+    QVERIFY(failed.takeFirst().front().toString().contains("Network adapter mc-test-missing is unavailable"));
+    QTRY_VERIFY(!worker.running());
+    QCOMPARE(started.size(), 0);
+    QVERIFY(!media.readable(0));
+    QVERIFY(!controllerPackets.readable(0));
+    QCOMPARE(openDescriptorCount(), initialDescriptorCount);
+
+    config.networkAdapter = "lo";
+    rejectRegistration = true;
+    QVERIFY(worker.start(config));
+    QTRY_COMPARE(failed.size(), 1);
+    const auto registrationError = failed.takeFirst().front().toString();
+    QVERIFY(registrationError.contains("Controller forwarding on lo failed"));
+    QVERIFY(registrationError.contains("Permission denied"));
+    QVERIFY(registrationError.contains("VPN policy"));
+    QTRY_VERIFY(!worker.running());
+    QVERIFY(!media.readable(0));
+    QVERIFY(!controllerPackets.readable(0));
+    QCOMPARE(openDescriptorCount(), initialDescriptorCount);
+    rejectRegistration = false;
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        mediaBinding = controllerBinding = -1;
+        warnings.clear();
+        QVERIFY(worker.start(config));
+        QVERIFY(std::ranges::equal(controllerPackets.receive(), TriggerRegistration));
+        QCOMPARE(controllerBinding.load(), 1);
+        media.receiveMode(mode);
+        QCOMPARE(mediaBinding.load(), 1);
+        QCOMPARE(controllerBindingAtInit.load(), 1);
+        QTRY_COMPARE(started.size(), cycle + 1);
+
+        const auto peer = controllerPackets.peer();
+        QCOMPARE(peer.sin_addr.s_addr, media.peer().sin_addr.s_addr);
+        QVERIFY(peer.sin_port != 0 && peer.sin_port != media.peer().sin_port);
+        const auto hasWarning = [&warnings](const QString& message) {
+            return std::ranges::any_of(warnings, [&](const auto& args) {
+                return args.front().toString().contains(message);
+            });
+        };
+        QVERIFY(hasWarning(QString::fromStdString(udpEndpoint(peer))));
+        QVERIFY(hasWarning(QString::fromStdString("Video UDP " + udpEndpoint(media.peer()))));
+
+        std::array<std::uint8_t, 9> snapshot{1};
+        const auto sendSnapshot = [&](int source) {
+            return sendto(source, snapshot.data(), snapshot.size(), 0,
+                reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+        };
+        QCOMPARE(sendSnapshot(impostor), snapshot.size());
+        QTRY_VERIFY(hasWarning("Rejected traffic from unexpected endpoint"));
+        QVERIFY(!hasWarning("Valid controller snapshot received"));
+        QCOMPARE(sendSnapshot(input), snapshot.size());
+        QTRY_VERIFY(hasWarning("Valid controller snapshot received"));
+        if (cycle == 2) {
+            adapterMissing = true;
+            QTRY_COMPARE_WITH_TIMEOUT(failed.size(), 1, 2000);
+            QVERIFY(failed.takeFirst().front().toString().contains("Network adapter lo is unavailable"));
+            QTRY_VERIFY(!worker.running());
+        }
+        worker.stop();
+        QVERIFY(media.receiveClose(512));
+        QCOMPARE(openDescriptorCount(), initialDescriptorCount);
+    }
 }
 
 QTEST_GUILESS_MAIN(CrtStreamTest)

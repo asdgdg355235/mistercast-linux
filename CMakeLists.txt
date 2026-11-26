@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core Widgets DBus)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Widgets DBus Network)
 
 if(BUILD_TESTING)
     add_executable(crt_modeline_test tests/CrtModelineTest.cpp src/ui/CrtModeControls.cpp)
@@ -23,8 +23,10 @@ if(BUILD_TESTING)
     set_target_properties(crt_stream_test PROPERTIES AUTOMOC ON)
     target_link_libraries(crt_stream_test PRIVATE mistercast_core Qt6::Test PkgConfig::PIPEWIRE PkgConfig::LZ4)
     target_compile_options(crt_stream_test PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_options(crt_stream_test PRIVATE
+        -Wl,--wrap=send -Wl,--wrap=sendto -Wl,--wrap=if_nametoindex)
     add_test(NAME crt_stream COMMAND crt_stream_test)
-    set_tests_properties(crt_stream PROPERTIES TIMEOUT 10 LABELS integration RESOURCE_LOCK groovy_udp_32100)
+    set_tests_properties(crt_stream PROPERTIES TIMEOUT 10 LABELS integration RESOURCE_LOCK "groovy_udp_32100;groovy_udp_32101")
 
     find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
 endif()
@@ -53,6 +55,8 @@ add_library(mistercast_core
     src/input/ControllerReceiver.h
     src/input/MpvIpc.cpp
     src/input/MpvIpc.h
+    src/net/UdpSocket.cpp
+    src/net/UdpSocket.h
     src/core/AudioFrameCadence.h
     src/core/CrtGeometry.cpp
     src/core/CrtGeometry.h
@@ -137,6 +141,7 @@ target_link_libraries(mistercast_gui PUBLIC
     Qt6::Widgets
     Qt6::DBus
     PkgConfig::PIPEWIRE
+    PRIVATE Qt6::Network
 )
 
 target_compile_options(mistercast_gui PRIVATE -Wall -Wextra -Wpedantic)
@@ -152,7 +157,7 @@ qt_add_resources(mistercast "modelines"
 if(BUILD_TESTING)
     add_executable(main_window_test tests/MainWindowTest.cpp)
     set_target_properties(main_window_test PROPERTIES AUTOMOC ON)
-    target_link_libraries(main_window_test PRIVATE mistercast_gui Qt6::Test)
+    target_link_libraries(main_window_test PRIVATE mistercast_gui Qt6::Test Qt6::Network)
     qt_add_resources(main_window_test "modelines" PREFIX "/mistercast" FILES resources/modelines.dat)
     add_test(NAME main_window COMMAND main_window_test)
     set_tests_properties(main_window PROPERTIES LABELS integration TIMEOUT 15
@@ -210,6 +215,17 @@ if(BUILD_TESTING)
 
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_executable(network_adapter_probe tests/NetworkAdapterProbe.cpp)
+        target_link_libraries(network_adapter_probe PRIVATE mistercast_core)
+        target_compile_options(network_adapter_probe PRIVATE -Wall -Wextra -Wpedantic)
+        foreach(scenario IN ITEMS routing firewall)
+            add_test(NAME network_adapter_${scenario} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/network_adapter_namespace.py
+                $<TARGET_FILE:network_adapter_probe> $<TARGET_FILE:main_window_test> ${scenario})
+            set_tests_properties(network_adapter_${scenario} PROPERTIES
+                LABELS integration SKIP_RETURN_CODE 77 TIMEOUT 30)
+        endforeach()
+
         add_executable(gamma24_reference_test tests/Gamma24Reference.cpp)
         target_link_libraries(gamma24_reference_test PRIVATE mistercast_core)
         target_compile_options(gamma24_reference_test PRIVATE -Wall -Wextra -Wpedantic)
