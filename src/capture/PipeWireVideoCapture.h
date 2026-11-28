@@ -7,6 +7,10 @@
 #include "core/ScalingExecutor.h"
 #include "core/Modeline.h"
 
+#ifdef MISTERCAST_VULKAN_VIDEO
+#include "gpu/GpuVideo.h"
+#endif
+
 #include <QObject>
 
 #include <pipewire/pipewire.h>
@@ -16,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <unordered_map>
 
 namespace mistercast {
 
@@ -32,6 +37,9 @@ public:
         std::uint64_t pipeWireSerial,
         QString& error);
     void stop();
+#ifdef MISTERCAST_VULKAN_VIDEO
+    void setGpuOptions(GpuVideoOptions options);
+#endif
     void setContentViewport(ContentViewport viewport);
     void setFramingSettings(FramingSettings settings);
     void setIccSettings(IccProcessingSettings settings);
@@ -42,12 +50,17 @@ public:
 signals:
     void started(std::uint32_t width, std::uint32_t height, const QString& format);
     void failed(const QString& message);
+    void processingStatus(const QString& message);
 
 public:
     static void onStateChanged(
         void* data, pw_stream_state oldState, pw_stream_state state, const char* error);
     static void onParamChanged(void* data, std::uint32_t id, const spa_pod* parameter);
     static void onProcess(void* data);
+#ifdef MISTERCAST_VULKAN_VIDEO
+    static void onAddBuffer(void* data, pw_buffer* buffer);
+    static void onRemoveBuffer(void* data, pw_buffer* buffer);
+#endif
 
 private:
     void handleStateChanged(pw_stream_state state, const char* error);
@@ -71,6 +84,9 @@ private:
         ContentViewport viewport{};
         CrtGeometrySettings geometry{};
         IccProcessingSettings icc{};
+#ifdef MISTERCAST_VULKAN_VIDEO
+        GpuVideoOptions gpu;
+#endif
         std::uint64_t revision{}, framingRevision{};
     };
     ProcessingSettings settings_;
@@ -79,7 +95,9 @@ private:
     void scheduleRerender(unsigned retries = 2);
     static int onRerender(spa_loop*, bool, std::uint32_t, const void*, std::size_t, void*);
     void rerender();
-    void convertSource(const SourceFrame* source, FrameMailbox::Clock::time_point capturedAt);
+    void convertSource(const SourceFrame* source, FrameMailbox::Clock::time_point capturedAt,
+                       std::optional<std::uint64_t> sourceGeneration = {},
+                       std::optional<std::uint64_t> settingsRevision = {});
     bool renderBaseline(const SourceFrame* source, const ProcessingSettings& settings,
                         FrameMailbox::Clock::time_point capturedAt);
     void cacheSource(const SourceFrame& source);
@@ -105,7 +123,8 @@ private:
         FrameMailbox::Clock::time_point capturedAt;
     };
     std::optional<Baseline> baseline_;
-    std::uint64_t sourceGeneration_{}, processingFailures_{};
+    std::atomic_uint64_t sourceGeneration_{};
+    std::uint64_t processingFailures_{};
     std::optional<std::uint64_t> lastPublishedRevision_;
     std::optional<CrtGeometryPlan> geometryPlan_;
     CrtGeometrySettings plannedGeometry_{};
@@ -117,6 +136,18 @@ private:
     std::atomic_uint64_t generation_{};
     bool loopStarted_{};
     bool reachedStreamingState_{};
+#ifdef MISTERCAST_VULKAN_VIDEO
+    struct GpuWorker;
+    std::unique_ptr<GpuWorker> gpuWorker_;
+    void publishGpuStatus(QString message, std::uint64_t generation);
+    void downgradeCapture();
+    void startGpuWorker(std::unique_ptr<GpuVideo> context, const GpuVideoOptions&);
+    bool enqueueGpuFrame(const SourceFrame*, FrameMailbox::Clock::time_point);
+    std::vector<std::uint8_t> sharedFormat_;
+    std::unordered_map<pw_buffer*, std::uint64_t> registeredBuffers_;
+    std::uint64_t nextBufferId_{};
+    bool modifierNegotiated_{}, dmaAdvertised_{};
+#endif
 };
 
 } // namespace mistercast

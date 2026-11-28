@@ -24,6 +24,9 @@ public:
     ~StreamingCoordinator() override;
 
     void selectSource();
+#ifdef MISTERCAST_VULKAN_VIDEO
+    void setGpuOptions(GpuVideoOptions options) { videoCapture_.setGpuOptions(std::move(options)); }
+#endif
     void startStreaming(std::string host, bool audioEnabled,
                         bool controllerEnabled = false, std::string mpvIpcPath = {},
                         bool systemGamepads = false, std::string networkAdapter = {});
@@ -56,6 +59,7 @@ signals:
     void outputModePreview(const QString& description);
     void failed(const QString& message);
     void warning(const QString& message);
+    void processingStatus(const QString& message);
     void videoDiagnostics(const VideoDiagnostics& snapshot);
     void audioDiagnostics(const AudioDiagnostics& snapshot);
     void fpgaDiagnostics(const FpgaDiagnostics& snapshot);

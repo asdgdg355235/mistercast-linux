@@ -317,13 +317,24 @@ if(BUILD_TESTING)
     set_tests_properties(portal_response PROPERTIES TIMEOUT 10 LABELS unit)
 endif()
 
+option(MISTERCAST_BUILD_BENCHMARKS "Build the optional video processing benchmarks" OFF)
+option(MISTERCAST_VULKAN_VIDEO "Build Vulkan AVIR video support" OFF)
+if(MISTERCAST_VULKAN_VIDEO)
+    add_subdirectory(src/gpu)
+    target_link_libraries(mistercast_gui PUBLIC mistercast_gpu)
+    target_sources(mistercast_gui PRIVATE src/ui/GpuSettingsDialog.cpp)
+    if(TARGET pipewire_geometry_test)
+        target_link_libraries(pipewire_geometry_test PRIVATE mistercast_gpu)
+    endif()
+endif()
+
 include(GNUInstallDirs)
 install(TARGETS mistercast RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES packaging/mistercast.desktop
     DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES resources/mistercast.svg
     DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
-install(FILES README.md docs/linux-gamepads.md docs/crt-geometry.md docs/icc-color.md docs/content-viewport.md
+install(FILES README.md docs/linux-gamepads.md docs/crt-geometry.md docs/icc-color.md docs/content-viewport.md docs/vulkan-video.md
     packaging/70-mistercast-input.rules
     DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES COPYING LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
@@ -332,7 +343,6 @@ install(FILES third_party/avir/LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR}/avir)
 install(FILES third_party/switchres/COPYING third_party/switchres/README.md
     DESTINATION ${CMAKE_INSTALL_DOCDIR}/switchres)
 
-option(MISTERCAST_BUILD_BENCHMARKS "Build the optional video processing benchmarks" OFF)
 if(MISTERCAST_BUILD_BENCHMARKS)
     add_executable(viewport_benchmark tests/ViewportBenchmark.cpp)
     target_link_libraries(viewport_benchmark PRIVATE mistercast_core)

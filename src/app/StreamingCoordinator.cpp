@@ -12,6 +12,7 @@ StreamingCoordinator::StreamingCoordinator(QObject* parent)
     , portal_(this)
     , controller_(mailbox_, audioCapture_, this)
 {
+    connect(&videoCapture_, &PipeWireVideoCapture::processingStatus, this, &StreamingCoordinator::processingStatus);
     QSettings settings;
     videoCapture_.setGeometrySettings(loadCrtGeometryProfile(settings, outputMode_).geometry);
     videoCapture_.setContentViewport(loadContentViewport(settings, outputMode_));

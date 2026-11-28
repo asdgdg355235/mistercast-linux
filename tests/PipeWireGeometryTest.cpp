@@ -28,6 +28,9 @@ private slots:
     void staticSourceAndModeEpoch();
     void staticSourceViewport();
     void iccStaticInterlaced();
+#ifdef MISTERCAST_VULKAN_VIDEO
+    void vulkanQueueRerendersLatestSourceInNewMode();
+#endif
 };
 
 void PipeWireGeometryTest::staticSourceAndModeEpoch()
@@ -334,6 +337,56 @@ void PipeWireGeometryTest::iccStaticInterlaced()
              FrameReadResult::NoChange);
     capture->stop();
 }
+
+#ifdef MISTERCAST_VULKAN_VIDEO
+void PipeWireGeometryTest::vulkanQueueRerendersLatestSourceInNewMode()
+{
+    GpuVideoOptions options;
+    options.framesInFlight = 3;
+    options.fallback = false;
+    std::unique_ptr<GpuVideo> gpu;
+    try {
+        gpu = std::make_unique<GpuVideo>(options, true);
+    } catch (const std::exception&) {
+        QSKIP("Vulkan compute device unavailable");
+    }
+    auto mailbox = std::make_unique<FrameMailbox>();
+    auto capture = std::make_unique<PipeWireVideoCapture>(*mailbox);
+    auto output = std::make_unique<std::array<std::uint8_t, kMaximumFrameBytes>>();
+    auto mode = kDefaultModeline;
+    mode.hActive = 16;
+    mode.vActive = 12;
+    const auto epoch = capture->setOutputMode(mode, false);
+    capture->setFramingSettings({.vulkanAvir = true});
+    capture->setGpuOptions(options);
+    QVERIFY(startLoop(*capture));
+    capture->startGpuWorker(std::move(gpu), options);
+    std::vector<std::uint8_t> pixels(mode.fullFrameBytes(), 11);
+    const SourceFrame frame{pixels.data(), 16, 12, 48, PixelFormat::Bgr};
+    for (unsigned i = 11; i < 26; ++i) {
+        std::ranges::fill(pixels, i);
+        QVERIFY(capture->enqueueGpuFrame(&frame, FrameMailbox::Clock::now()));
+    }
+    FrameCursor cursor;
+    FrameMetadata metadata;
+    const FrameSpec first{mode.fullFrameBytes(), 16, 12, epoch};
+    const auto wait = [&] (const FrameSpec& spec) {
+        return mailbox->waitForLatest(*output, cursor, metadata, spec, std::chrono::seconds(7));
+    };
+    QCOMPARE(wait(first), FrameReadResult::Copied);
+    while (output->front() != 25) QCOMPARE(wait(first), FrameReadResult::Copied);
+    QCOMPARE(output->front(), std::uint8_t{25});
+    const auto time = metadata.capturedAt;
+    mode.hActive = 8;
+    mode.vActive = 6;
+    const auto newEpoch = capture->setOutputMode(mode, true);
+    QCOMPARE(wait({mode.fullFrameBytes(), 8, 6, newEpoch}), FrameReadResult::Copied);
+    QCOMPARE(metadata.capturedAt, time);
+    QCOMPARE(metadata.modeEpoch.value, newEpoch.value);
+    QVERIFY(std::all_of(output->begin(), output->begin()+mode.fullFrameBytes(),
+        [](auto code) { return code == 25; }));
+}
+#endif
 
 } // namespace mistercast
 

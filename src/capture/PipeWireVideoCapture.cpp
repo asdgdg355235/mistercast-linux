@@ -13,9 +13,13 @@
 #include <spa/utils/result.h>
 
 #include <algorithm>
+#include <thread>
+#include <tuple>
 #include <utility>
 #include <string>
 #include <unistd.h>
+#include <fcntl.h>
+#include <cstring>
 
 namespace mistercast {
 namespace {
@@ -28,10 +32,80 @@ const pw_stream_events kStreamEvents = [] {
     events.state_changed = PipeWireVideoCapture::onStateChanged;
     events.param_changed = PipeWireVideoCapture::onParamChanged;
     events.process = PipeWireVideoCapture::onProcess;
+#ifdef MISTERCAST_VULKAN_VIDEO
+    events.add_buffer = PipeWireVideoCapture::onAddBuffer;
+    events.remove_buffer = PipeWireVideoCapture::onRemoveBuffer;
+#endif
     return events;
 }();
 
 } // namespace
+
+#ifdef MISTERCAST_VULKAN_VIDEO
+#include "VideoGpuWorker.inc"
+
+void PipeWireVideoCapture::startGpuWorker(std::unique_ptr<GpuVideo> context, const GpuVideoOptions& options)
+{
+    gpuWorker_ = std::make_unique<GpuWorker>(*this);
+    gpuWorker_->start(std::move(context), options);
+}
+
+bool PipeWireVideoCapture::enqueueGpuFrame(const SourceFrame* source, FrameMailbox::Clock::time_point at)
+{
+    if (!gpuWorker_ || !settingsSnapshot().framing.vulkanAvir) return false;
+    try {
+        gpuWorker_->enqueue(source, at);
+    } catch (const std::bad_alloc&) {
+        qWarning() << "Unable to allocate capture upload staging";
+    }
+    return true;
+}
+
+void PipeWireVideoCapture::onAddBuffer(void* data, pw_buffer* buffer)
+{
+    auto& self = *static_cast<PipeWireVideoCapture*>(data);
+    self.registeredBuffers_.emplace(buffer, ++self.nextBufferId_);
+}
+
+void PipeWireVideoCapture::onRemoveBuffer(void* data, pw_buffer* buffer)
+{
+    static_cast<PipeWireVideoCapture*>(data)->registeredBuffers_.erase(buffer);
+}
+
+void PipeWireVideoCapture::downgradeCapture()
+{
+    const auto generation = generation_.load();
+    QMetaObject::invokeMethod(this, [this, generation] {
+        if (generation != generation_.load() || !loop_) return;
+        pw_thread_loop_lock(loop_);
+        if (stream_ && dmaAdvertised_ && !sharedFormat_.empty()) {
+            const auto* format = reinterpret_cast<const spa_pod*>(sharedFormat_.data());
+            pw_stream_update_params(stream_, &format, 1);
+            dmaAdvertised_ = false;
+        }
+        pw_thread_loop_unlock(loop_);
+    });
+}
+
+void PipeWireVideoCapture::publishGpuStatus(QString message, std::uint64_t generation)
+{
+    QMetaObject::invokeMethod(this, [this, generation, message = std::move(message)] {
+        if (generation == generation_.load()) emit processingStatus(message);
+    });
+}
+
+void PipeWireVideoCapture::setGpuOptions(GpuVideoOptions options)
+{
+    {
+        std::lock_guard lock(settingsMutex_);
+        if (options == settings_.gpu) return;
+        settings_.gpu = std::move(options);
+        ++settings_.framingRevision;
+        ++settings_.revision;
+    }
+    scheduleRerender();
+}
+#endif
 
 PipeWireVideoCapture::PipeWireVideoCapture(FrameMailbox& mailbox, QObject* parent)
     : QObject(parent)
@@ -112,7 +186,7 @@ bool PipeWireVideoCapture::start(
 
     pw_stream_add_listener(stream_, &streamListener_, &kStreamEvents, this);
 
-    std::array<std::uint8_t, 2048> parameterBuffer{};
+    alignas(8) std::array<std::uint8_t, 16384> parameterBuffer{};
     spa_pod_builder builder = SPA_POD_BUILDER_INIT(parameterBuffer.data(), parameterBuffer.size());
     
     const auto preferredMode = settingsSnapshot().raster;
@@ -124,7 +198,7 @@ bool PipeWireVideoCapture::start(
     const spa_fraction preferredFrameRate = SPA_FRACTION(60, 1);
     const spa_fraction minimumFrameRate = SPA_FRACTION(0, 1);
     const spa_fraction maximumFrameRate = SPA_FRACTION(240, 1);
-    const spa_pod* parameters[] = {
+    const spa_pod* sharedFormat[] = {
         static_cast<spa_pod*>(spa_pod_builder_add_object(
             &builder,
             SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
@@ -144,11 +218,53 @@ bool PipeWireVideoCapture::start(
                 &preferredFrameRate, &minimumFrameRate, &maximumFrameRate)))
     };
 
+    std::vector<const spa_pod*> parameters;
+#ifdef MISTERCAST_VULKAN_VIDEO
+    const auto current = settingsSnapshot();
+    std::unique_ptr<GpuVideo> gpu;
+    if (current.framing.vulkanAvir && current.gpu.backend != GpuVideoOptions::Backend::Cpu) {
+        try {
+            gpu = std::make_unique<GpuVideo>(current.gpu);
+        } catch (const std::exception& exception) {
+            qWarning() << exception.what();
+        }
+    }
+    sharedFormat_.resize(SPA_POD_SIZE(sharedFormat[0]));
+    std::memcpy(sharedFormat_.data(), sharedFormat[0], sharedFormat_.size());
+    if (gpu && current.gpu.dmaBuf) {
+        for (auto format : {SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_BGRA,
+                            SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_BGR, SPA_VIDEO_FORMAT_RGB}) {
+            PixelFormat pixel{};
+            if (!pixelFormat(format, pixel)) continue;
+            const auto modifiers = gpu->modifiers(pixel);
+            if (modifiers.empty() || modifiers.size() > 64) continue;
+            spa_pod_frame object, choice;
+            spa_pod_builder_push_object(&builder, &object, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+            spa_pod_builder_add(&builder,
+                SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                SPA_FORMAT_VIDEO_format, SPA_POD_Id(format),
+                SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&preferredSize, &minimumSize, &maximumSize),
+                SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&preferredFrameRate, &minimumFrameRate,
+                    &maximumFrameRate), 0);
+            spa_pod_builder_prop(&builder, SPA_FORMAT_VIDEO_modifier,
+                                 SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+            spa_pod_builder_push_choice(&builder, &choice, SPA_CHOICE_Enum, 0);
+            spa_pod_builder_long(&builder, modifiers.front());
+            for (const auto modifier : modifiers) spa_pod_builder_long(&builder, modifier);
+            spa_pod_builder_pop(&builder, &choice);
+            if (auto* pod = static_cast<spa_pod*>(spa_pod_builder_pop(&builder, &object))) parameters.push_back(pod);
+        }
+    }
+    dmaAdvertised_ = !parameters.empty();
+    startGpuWorker(std::move(gpu), current.gpu);
+#endif
+    parameters.push_back(sharedFormat[0]);
     running_ = true;
     const int result = pw_stream_connect(
         stream_, PW_DIRECTION_INPUT, pipeWireSerial == 0 ? nodeId : PW_ID_ANY,
         static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
-        parameters, 1);
+        parameters.data(), parameters.size());
     pw_thread_loop_unlock(loop_);
 
     if (result < 0) {
@@ -169,6 +285,14 @@ void PipeWireVideoCapture::stop()
     running_ = false;
 
     ++generation_;
+#ifdef MISTERCAST_VULKAN_VIDEO
+    // Prevent callbacks from enqueueing before joining their consumer.
+    if (loop_ && loopStarted_) pw_thread_loop_lock(loop_);
+    auto worker = std::move(gpuWorker_);
+    if (loop_ && loopStarted_) pw_thread_loop_unlock(loop_);
+    if (worker) worker->stop();
+    worker.reset();
+#endif
 
     if (loop_ != nullptr && loopStarted_) {
         pw_thread_loop_lock(loop_);
@@ -202,7 +326,10 @@ void PipeWireVideoCapture::stop()
     }
 
     format_ = {};
-
+#ifdef MISTERCAST_VULKAN_VIDEO
+    registeredBuffers_.clear();
+    modifierNegotiated_ = dmaAdvertised_ = false;
+#endif
     reachedStreamingState_ = false;
     rerenderPending_ = false;
     rerenderRetryPending_ = false;
@@ -280,6 +407,12 @@ void PipeWireVideoCapture::scheduleRerender(unsigned retries)
     Q_ASSERT(thread() == QThread::currentThread());
     // Only the QObject owner can create/destroy the loop or enqueue work.
     // Never take the PipeWire loop lock here, including during a retry.
+#ifdef MISTERCAST_VULKAN_VIDEO
+    if (running_ && gpuWorker_ && settingsSnapshot().framing.vulkanAvir) {
+        gpuWorker_->requestRerender();
+        return;
+    }
+#endif
     if (!running_ || rerenderRetryPending_ || rerenderPending_.exchange(true)) return;
     const auto generation = generation_.load();
     // The pending flag gives this request exclusive use of the token until
@@ -350,6 +483,9 @@ ModeEpoch PipeWireVideoCapture::setOutputMode(const Modeline& modeline, bool reu
 
     const auto old = std::exchange(baseline_, std::nullopt);
     lastPublishedRevision_.reset();
+#ifdef MISTERCAST_VULKAN_VIDEO
+    if (gpuWorker_ && settings.framing.vulkanAvir && reuseCachedFrame) gpuWorker_->requestRerender();
+#endif
     if (!reuseCachedFrame || !old || old->sourceGeneration != sourceGeneration_) {
         cachedSource_.reset();
         cachedBlank_ = false;
@@ -409,9 +545,25 @@ bool PipeWireVideoCapture::renderBaseline(const SourceFrame* source, const Proce
     const auto& mode = settings.raster;
     // Workers can fail after touching the destination. Only mark a completed raster valid.
     baseline_.reset();
-    if (!validCrtGeometryRaster(mode) ||
-        (source && !FrameProcessor::composeViewport(scalingExecutor_, *source, converted_,
-            viewportScratch_, mode, settings.framing, settings.viewport))) {
+    if (!validCrtGeometryRaster(mode)) return false;
+    bool valid = true;
+    if (source) {
+#ifdef MISTERCAST_VULKAN_VIDEO
+        if (settings.framing.vulkanAvir) {
+            try {
+                valid = GpuVideo::cpuResize(*source, {mode, settings.framing, settings.viewport,
+                    settings.geometry, settings.icc, settings.gpu}, converted_);
+            } catch (const std::exception&) {
+                valid = false;
+            }
+        } else
+#endif
+        {
+            valid = FrameProcessor::composeViewport(scalingExecutor_, *source, converted_,
+                viewportScratch_, mode, settings.framing, settings.viewport);
+        }
+    }
+    if (!valid) {
         ++processingFailures_;
         return false;
     }
@@ -450,10 +602,14 @@ void PipeWireVideoCapture::cacheSource(const SourceFrame& source)
 }
 
 void PipeWireVideoCapture::convertSource(const SourceFrame* source,
-                                         FrameMailbox::Clock::time_point capturedAt)
+                                         FrameMailbox::Clock::time_point capturedAt,
+                                         std::optional<std::uint64_t> sourceGeneration,
+                                         std::optional<std::uint64_t> settingsRevision)
 {
     std::lock_guard lock(frameMutex_);
     const auto settings = settingsSnapshot();
+    if ((sourceGeneration && *sourceGeneration != sourceGeneration_.load()) ||
+        (settingsRevision && *settingsRevision != settings.revision)) return;
     const auto start = FrameMailbox::Clock::now();
     cachedSource_.reset();
     cachedBlank_ = false;
@@ -556,7 +712,11 @@ void PipeWireVideoCapture::handleParamChanged(std::uint32_t id, const spa_pod* p
 
     std::array<std::uint8_t, 1024> parameterBuffer{};
     spa_pod_builder builder = SPA_POD_BUILDER_INIT(parameterBuffer.data(), parameterBuffer.size());
-    const std::uint32_t dataTypes = (1u << SPA_DATA_MemPtr) | (1u << SPA_DATA_MemFd);
+    std::uint32_t dataTypes = (1u << SPA_DATA_MemPtr) | (1u << SPA_DATA_MemFd);
+#ifdef MISTERCAST_VULKAN_VIDEO
+    modifierNegotiated_ = spa_pod_find_prop(parameter, nullptr, SPA_FORMAT_VIDEO_modifier) != nullptr;
+    if (modifierNegotiated_) dataTypes = 1u << SPA_DATA_DmaBuf;
+#endif
     const spa_pod* parameters[] = {
         static_cast<spa_pod*>(spa_pod_builder_add_object(
             &builder, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
@@ -565,14 +725,18 @@ void PipeWireVideoCapture::handleParamChanged(std::uint32_t id, const spa_pod* p
             SPA_PARAM_BUFFERS_size, SPA_POD_Int(
                 static_cast<int>(parsed.size.width * parsed.size.height * 4)),
             SPA_PARAM_BUFFERS_stride, SPA_POD_Int(static_cast<int>(parsed.size.width * 4)),
-            SPA_PARAM_BUFFERS_dataType, SPA_POD_Int(static_cast<int>(dataTypes)))),
+            SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(static_cast<int>(dataTypes)))),
         static_cast<spa_pod*>(spa_pod_builder_add_object(
             &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
             SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
             SPA_PARAM_META_size, SPA_POD_Int(sizeof(spa_meta_header)))),
+        static_cast<spa_pod*>(spa_pod_builder_add_object(
+            &builder, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoCrop),
+            SPA_PARAM_META_size, SPA_POD_Int(sizeof(spa_meta_region)))),
     };
 
-    pw_stream_update_params(stream_, parameters, 2);
+    pw_stream_update_params(stream_, parameters, std::size(parameters));
 
     const auto width = parsed.size.width;
     const auto height = parsed.size.height;
@@ -611,6 +775,42 @@ void PipeWireVideoCapture::processFrame()
     const auto dequeuedAt = FrameMailbox::Clock::now();
     const spa_buffer* buffer = latest->buffer;
 
+#ifdef MISTERCAST_VULKAN_VIDEO
+    if (buffer->n_datas && buffer->datas[0].type == SPA_DATA_DmaBuf) {
+        const auto& data = buffer->datas[0];
+        const auto registered = registeredBuffers_.find(latest);
+        PixelFormat pixel{};
+        if (gpuWorker_ && modifierNegotiated_ && buffer->n_datas == 1 && registered != registeredBuffers_.end() &&
+            data.chunk && data.chunk->stride > 0 && !(data.chunk->flags & (SPA_CHUNK_FLAG_CORRUPTED | SPA_CHUNK_FLAG_EMPTY)) &&
+            pixelFormat(format_.format, pixel)) {
+            const int fd = fcntl(data.fd, F_DUPFD_CLOEXEC, 0);
+            if (fd >= 0) {
+                GpuDmaBuf image{pixel, static_cast<int>(format_.size.width), static_cast<int>(format_.size.height),
+                    fd, std::size_t(data.mapoffset) + data.chunk->offset, std::size_t(data.chunk->stride), format_.modifier};
+                const auto* crop = static_cast<const spa_meta_region*>(
+                    spa_buffer_find_meta_data(buffer, SPA_META_VideoCrop, sizeof(spa_meta_region)));
+                if (crop && crop->region.position.x >= 0 && crop->region.position.y >= 0 &&
+                    crop->region.size.width && crop->region.size.height &&
+                    std::uint64_t(crop->region.position.x) + crop->region.size.width <= format_.size.width &&
+                    std::uint64_t(crop->region.position.y) + crop->region.size.height <= format_.size.height) {
+                    image.cropX = crop->region.position.x;
+                    image.cropY = crop->region.position.y;
+                    image.cropWidth = crop->region.size.width;
+                    image.cropHeight = crop->region.size.height;
+                }
+                try {
+                    gpuWorker_->enqueueDma(latest, registered->second, image, dequeuedAt);
+                    return;
+                } catch (const std::bad_alloc&) {
+                    close(fd);
+                }
+            }
+        }
+        pw_stream_queue_buffer(stream_, latest);
+        return;
+    }
+#endif
+
     if (buffer->n_datas == 0 || buffer->datas[0].data == nullptr ||
         buffer->datas[0].chunk == nullptr || buffer->datas[0].chunk->size == 0 ||
         (buffer->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0) {
@@ -619,7 +819,10 @@ void PipeWireVideoCapture::processFrame()
     }
 
     if ((buffer->datas[0].chunk->flags & SPA_CHUNK_FLAG_EMPTY) != 0) {
-        convertSource(nullptr, dequeuedAt);
+#ifdef MISTERCAST_VULKAN_VIDEO
+        if (!enqueueGpuFrame(nullptr, dequeuedAt))
+#endif
+            convertSource(nullptr, dequeuedAt);
         pw_stream_queue_buffer(stream_, latest);
         return;
     }
@@ -666,7 +869,7 @@ void PipeWireVideoCapture::processFrame()
     }
 
     const auto* pixels = static_cast<const std::uint8_t*>(data.data) + offset;
-    const SourceFrame source{
+    SourceFrame source{
         pixels,
         format_.size.width,
         format_.size.height,
@@ -674,7 +877,22 @@ void PipeWireVideoCapture::processFrame()
         pixelFormatValue,
     };
 
-    convertSource(&source, dequeuedAt);
+    const auto* crop = static_cast<const spa_meta_region*>(
+        spa_buffer_find_meta_data(buffer, SPA_META_VideoCrop, sizeof(spa_meta_region)));
+    if (crop && crop->region.position.x >= 0 && crop->region.position.y >= 0 &&
+        crop->region.size.width && crop->region.size.height &&
+        std::uint64_t(crop->region.position.x) + crop->region.size.width <= source.width &&
+        std::uint64_t(crop->region.position.y) + crop->region.size.height <= source.height) {
+        source.data += std::int64_t(crop->region.position.y) * stride +
+            std::int64_t(crop->region.position.x) * bytesPerPixel;
+        source.width = crop->region.size.width;
+        source.height = crop->region.size.height;
+        source.stride = static_cast<std::int32_t>(stride);
+    }
+#ifdef MISTERCAST_VULKAN_VIDEO
+    if (!enqueueGpuFrame(&source, dequeuedAt))
+#endif
+        convertSource(&source, dequeuedAt);
     pw_stream_queue_buffer(stream_, latest);
 }
 

@@ -3,6 +3,10 @@
 #include "ui/CrtGeometryControls.h"
 #include "ui/ScalingSelector.h"
 #include "ui/IccProfileControls.h"
+#ifdef MISTERCAST_VULKAN_VIDEO
+#include "ui/GpuSettingsDialog.h"
+#include <QIcon>
+#endif
 
 #include "core/ModelineCatalog.h"
 #include "app/CrtGeometryProfile.h"
@@ -166,6 +170,14 @@ MainWindow::MainWindow(QWidget* parent)
     rotation_->setCurrentIndex(settings.value(QStringLiteral("rotation"), 0).toInt());
     scaling_ = new QComboBox(framingGroup);
     populateScalingSelector(*scaling_, settings);
+#ifdef MISTERCAST_VULKAN_VIDEO
+    const auto avirKey = QStringLiteral("vulkan-avir");
+    scaling_->addItem(tr("Vulkan AVIR"), avirKey);
+    if (settings.value(QStringLiteral("scalingAlgorithm")).toString() == avirKey)
+        scaling_->setCurrentIndex(scaling_->findData(avirKey));
+    gpuOptions_ = loadGpuOptions();
+    streaming_.setGpuOptions(gpuOptions_);
+#endif
     horizontalOffset_ = new QSpinBox(framingGroup);
     horizontalOffset_->setRange(-4096, 4096);
     horizontalOffset_->setValue(settings.value(QStringLiteral("horizontalOffset"), 0).toInt());
@@ -250,6 +262,25 @@ MainWindow::MainWindow(QWidget* parent)
     actions->addWidget(sourceButton_);
     actions->addWidget(startButton_);
     actions->addWidget(stopButton_);
+#ifdef MISTERCAST_VULKAN_VIDEO
+    auto* videoSettings = new QPushButton(QStringLiteral("⚙"), central);
+    const auto icon = QIcon::fromTheme(QStringLiteral("preferences-system"));
+    if (!icon.isNull()) {
+        videoSettings->setIcon(icon);
+        videoSettings->setText({});
+    }
+    videoSettings->setAccessibleName(tr("Video Processing Settings"));
+    videoSettings->setToolTip(tr("Video Processing Settings"));
+    actions->addWidget(videoSettings);
+    connect(videoSettings, &QPushButton::clicked, this, [this] {
+        showGpuSettings(this, gpuOptions_, gpuStatus_);
+        streaming_.setGpuOptions(gpuOptions_);
+    });
+    connect(&streaming_, &StreamingCoordinator::processingStatus, this, [this](const QString& status) {
+        gpuStatus_ = status;
+        appendStatus(status);
+    });
+#endif
     layout->addLayout(actions);
 
     auto* statusScroll = new QScrollArea(central);
@@ -754,7 +785,12 @@ void MainWindow::updateFramingSettings()
     settings.offsetY = verticalOffset_->value();
     settings.scaling = selectedScalingAlgorithm(*scaling_);
     QSettings persistent;
-    saveScalingSelection(*scaling_, persistent);
+#ifdef MISTERCAST_VULKAN_VIDEO
+    settings.vulkanAvir = scaling_->currentData().toString() == QStringLiteral("vulkan-avir");
+    if (settings.vulkanAvir) persistent.setValue(QStringLiteral("scalingAlgorithm"), scaling_->currentData());
+    else
+#endif
+        saveScalingSelection(*scaling_, persistent);
     streaming_.setFramingSettings(settings);
 }
 

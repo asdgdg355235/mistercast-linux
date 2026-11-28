@@ -52,6 +52,7 @@ struct FramingSettings {
     std::int32_t offsetY{};
     Rotation rotation{Rotation::None};
     ScalingAlgorithm scaling{ScalingAlgorithm::Nearest};
+    bool vulkanAvir{};
 };
 
 struct ContentViewport {

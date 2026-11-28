@@ -1,16 +1,27 @@
 #version 450
+#ifdef AVIR_CAPTURE
+layout(local_size_x=AVIR_GROUP) in;
+const uint operation=AVIR_OP;
+#else
 layout(local_size_x_id=0) in;
 layout(constant_id=1) const uint operation=1; // 0 unpack, 1 FIR, 2 pack
+#endif
 layout(set=0,binding=0,std430) readonly buffer Input { uint src[]; };
 layout(set=0,binding=1,std430) writeonly buffer Output { uint dst[]; };
 layout(set=0,binding=2,std430) readonly buffer Plan { uint data[]; };
 #ifdef AVIR_STORAGE_IMAGE
 layout(set=0,binding=3,rgba32f) uniform image2D intermediate;
 #endif
+#ifdef AVIR_CAPTURE
+layout(set=0,binding=4) uniform sampler2D captured;
+#endif
 layout(push_constant) uniform Params {
     uint count, width, srcWidth, channels;
     uint bits, gamma, alpha, vertical;
     uint rowBase, weightBase, samples, tiles;
+#ifdef AVIR_CAPTURE
+    uint cropX, cropY, swapChannels, tileRows;
+#endif
 } p;
 
 float encodeSRGB(float x) {
@@ -23,6 +34,16 @@ float encodeSRGB(float x) {
 // The fused horizontal pass decodes one packed source pixel per tap.
 // Four lanes share its coefficient and use one aligned intermediate pixel.
 vec4 decodePixel(uint pixel, uint mask, uint perWord) {
+#ifdef AVIR_CAPTURE
+    vec3 sampleValue=texelFetch(captured, ivec2(p.cropX+pixel%p.srcWidth,
+                                               p.cropY+pixel/p.srcWidth),0).rgb;
+    uvec3 code=uvec3(sampleValue*255.0+0.5);
+    if (p.swapChannels!=0) code=code.bgr;
+    if (p.gamma!=0)
+        return vec4(uintBitsToFloat(data[code.x]),uintBitsToFloat(data[code.y]),
+                    uintBitsToFloat(data[code.z]),0);
+    return vec4(code,0);
+#else
     if (operation==7) {
         // The second word exists exactly when the three source bytes cross
         // a word boundary. This also handles the final padded input word.
@@ -47,9 +68,14 @@ vec4 decodePixel(uint pixel, uint mask, uint perWord) {
             v[j]=j==p.alpha ? v[j]*(1.0/float(mask)) : uintBitsToFloat(data[code[j]]);
     }
     return v;
+#endif
 }
 // Tiled horizontal gathering decodes each source pixel once per workgroup.
+#ifdef AVIR_CAPTURE
+const uint tilePixels=1024;
+#else
 layout(constant_id=2) const uint tilePixels=1024;
+#endif
 shared vec4 tile[tilePixels];
 void horizontal() {
     uint block=gl_WorkGroupID.x, y=gl_WorkGroupID.y;
@@ -132,10 +158,14 @@ void main() {
     if (operation==6) {verticalRGB8(i); return;}
     uint perWord=32/p.bits, mask=(1u<<p.bits)-1u;
     if (operation==0) {
+#ifdef AVIR_CAPTURE
+        float sampleValue=decodePixel(i/p.channels,mask,perWord)[i%p.channels];
+#else
         uint v=(src[i/perWord] >> ((i%perWord)*p.bits)) & mask;
         float sampleValue=float(v);
         if (p.gamma!=0)
             sampleValue = i%p.channels==p.alpha ? float(v)*(1.0/float(mask)) : uintBitsToFloat(data[v]);
+#endif
         dst[i]=floatBitsToUint(sampleValue);
     } else if (operation==2) {
         uint packed=0;

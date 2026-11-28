@@ -48,6 +48,10 @@ private:
     [[nodiscard]] const Modeline& selectedModeline() const;
 
     StreamingCoordinator streaming_;
+#ifdef MISTERCAST_VULKAN_VIDEO
+    GpuVideoOptions gpuOptions_;
+    QString gpuStatus_{tr("No Vulkan frames processed")};
+#endif
 
     ContentViewport viewport_;
     QCheckBox* customContent_{};

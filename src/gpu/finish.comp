@@ -1,0 +1,80 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Filtered { uint scaled[]; };
+layout(set=0,binding=1,std430) writeonly buffer Frame { uint packed[]; };
+layout(set=0,binding=2,std430) readonly buffer Geometry { int map[]; };
+layout(set=0,binding=3,std430) readonly buffer Color { uint lut[]; };
+layout(push_constant) uniform Layout {
+    int width, height, contentX, contentY, contentWidth, contentHeight;
+    int rotation, geometry, color;
+} p;
+
+uint component(int x, int y, uint channel)
+{
+    x-=p.contentX;
+    y-=p.contentY;
+    if (x<0 || y<0 || x>=p.contentWidth || y>=p.contentHeight) return 0;
+    int stride=p.contentWidth;
+    if (p.rotation==1) {
+        int rotatedX=y;
+        y=p.contentWidth-1-x;
+        x=rotatedX;
+        stride=p.contentHeight;
+    } else if (p.rotation==2) {
+        int rotatedX=p.contentHeight-1-y;
+        y=x;
+        x=rotatedX;
+        stride=p.contentHeight;
+    } else if (p.rotation==3) {
+        x=p.contentWidth-1-x;
+        y=p.contentHeight-1-y;
+    }
+    uint byteIndex=uint((y*stride+x)*3)+channel;
+    return (scaled[byteIndex/4]>>(8*(byteIndex%4)))&255u;
+}
+
+uint gammaBlend(uint first, uint second, uint weight, int table)
+{
+    if (weight==0 || first==second) return first;
+    uint light=(256u-weight)*uint(map[table+int(first)])+weight*uint(map[table+int(second)]);
+    int code=0;
+    for (int step=128; step>0; step/=2) {
+        int candidate=code+step;
+        if (light>=uint(map[table+255+candidate])) code=candidate;
+    }
+    return uint(code);
+}
+
+uint sampleOutput(int column, int row, uint channel)
+{
+    if (p.geometry==0) return component(column,row,channel);
+    int x=map[column];
+    int rowStart=p.width+row*3;
+    int first=map[rowStart];
+    if (x<0 || first<0) return 0;
+    uint a=component(x,first,channel);
+    uint weight=uint(map[rowStart+2]);
+    if (weight==0) return a;
+    return gammaBlend(a,component(x,map[rowStart+1],channel),weight,p.width+p.height*3);
+}
+
+uint pixel(uint index)
+{
+    if (index>=uint(p.width*p.height)) return 0;
+    int x=int(index)%p.width, y=int(index)/p.width;
+    uint value=sampleOutput(x,y,0)|(sampleOutput(x,y,1)<<8)|(sampleOutput(x,y,2)<<16);
+    return p.color==0 ? value : lut[value];
+}
+
+void main()
+{
+    uint groupIndex=gl_GlobalInvocationID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x*64;
+    uint index=groupIndex*4;
+    uint word=groupIndex*3;
+    uint words=(uint(p.width*p.height*3)+3)/4;
+    if (word>=words) return;
+    uint a=pixel(index), b=pixel(index+1), c=pixel(index+2), d=pixel(index+3);
+    packed[word]=a|(b<<24);
+    if (word+1<words) packed[word+1]=(b>>8)|(c<<16);
+    if (word+2<words) packed[word+2]=(c>>16)|(d<<8);
+}
