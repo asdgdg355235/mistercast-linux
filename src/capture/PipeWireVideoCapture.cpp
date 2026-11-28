@@ -18,6 +18,8 @@
 #include <utility>
 #include <string>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <cstring>
 
@@ -61,10 +63,35 @@ bool PipeWireVideoCapture::enqueueGpuFrame(const SourceFrame* source, FrameMailb
     return true;
 }
 
+PipeWireVideoCapture::RegisteredBuffer::~RegisteredBuffer()
+{
+    if (pixels) munmap(const_cast<std::uint8_t*>(pixels), bytes);
+}
+
+const std::uint8_t* PipeWireVideoCapture::hostPixels(pw_buffer* buffer, const spa_data& data)
+{
+    if (data.type != SPA_DATA_MemPtr && data.type != SPA_DATA_MemFd) return nullptr;
+    if (data.data) return static_cast<const std::uint8_t*>(data.data);
+    if (data.type != SPA_DATA_MemFd || data.fd < 0 || !data.maxsize) return nullptr;
+    const auto found = registeredBuffers_.find(buffer);
+    if (found == registeredBuffers_.end()) return nullptr;
+    auto& registered = found->second;
+    if (registered.pixels) return registered.pixels;
+    struct stat bounds{};
+    if (fstat(data.fd, &bounds) != 0 || bounds.st_size < 0 ||
+        std::uint64_t(data.mapoffset) + data.maxsize > std::uint64_t(bounds.st_size))
+        return nullptr;
+    const auto* mapped = mmap(nullptr, data.maxsize, PROT_READ, MAP_SHARED, data.fd, data.mapoffset);
+    if (mapped == MAP_FAILED) return nullptr;
+    registered.pixels = static_cast<const std::uint8_t*>(mapped);
+    registered.bytes = data.maxsize;
+    return registered.pixels;
+}
+
 void PipeWireVideoCapture::onAddBuffer(void* data, pw_buffer* buffer)
 {
     auto& self = *static_cast<PipeWireVideoCapture*>(data);
-    self.registeredBuffers_.emplace(buffer, ++self.nextBufferId_);
+    self.registeredBuffers_.try_emplace(buffer, ++self.nextBufferId_);
 }
 
 void PipeWireVideoCapture::onRemoveBuffer(void* data, pw_buffer* buffer)
@@ -260,10 +287,16 @@ bool PipeWireVideoCapture::start(
     startGpuWorker(std::move(gpu), current.gpu);
 #endif
     parameters.push_back(sharedFormat[0]);
+    auto flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS;
+#ifdef MISTERCAST_VULKAN_VIDEO
+    // PipeWire's bulk map flag also maps DMA-BUFs marked mappable. A
+    // dual-format stream maps only MemFd buffers through hostPixels().
+    if (dmaAdvertised_) flags &= ~PW_STREAM_FLAG_MAP_BUFFERS;
+#endif
     running_ = true;
     const int result = pw_stream_connect(
         stream_, PW_DIRECTION_INPUT, pipeWireSerial == 0 ? nodeId : PW_ID_ANY,
-        static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
+        static_cast<pw_stream_flags>(flags),
         parameters.data(), parameters.size());
     pw_thread_loop_unlock(loop_);
 
@@ -799,7 +832,7 @@ void PipeWireVideoCapture::processFrame()
                     image.cropHeight = crop->region.size.height;
                 }
                 try {
-                    gpuWorker_->enqueueDma(latest, registered->second, image, dequeuedAt);
+                    gpuWorker_->enqueueDma(latest, registered->second.id, image, dequeuedAt);
                     return;
                 } catch (const std::bad_alloc&) {
                     close(fd);
@@ -811,7 +844,7 @@ void PipeWireVideoCapture::processFrame()
     }
 #endif
 
-    if (buffer->n_datas == 0 || buffer->datas[0].data == nullptr ||
+    if (buffer->n_datas == 0 ||
         buffer->datas[0].chunk == nullptr || buffer->datas[0].chunk->size == 0 ||
         (buffer->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) != 0) {
         pw_stream_queue_buffer(stream_, latest);
@@ -868,9 +901,17 @@ void PipeWireVideoCapture::processFrame()
         return;
     }
 
-    const auto* pixels = static_cast<const std::uint8_t*>(data.data) + offset;
+#ifdef MISTERCAST_VULKAN_VIDEO
+    const auto* pixels = hostPixels(latest, data);
+#else
+    const auto* pixels = static_cast<const std::uint8_t*>(data.data);
+#endif
+    if (!pixels) {
+        pw_stream_queue_buffer(stream_, latest);
+        return;
+    }
     SourceFrame source{
-        pixels,
+        pixels + offset,
         format_.size.width,
         format_.size.height,
         data.chunk->stride,

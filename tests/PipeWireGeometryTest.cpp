@@ -8,6 +8,8 @@
 #include <QtTest>
 
 #include <memory>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 namespace mistercast {
@@ -30,6 +32,7 @@ private slots:
     void iccStaticInterlaced();
 #ifdef MISTERCAST_VULKAN_VIDEO
     void vulkanQueueRerendersLatestSourceInNewMode();
+    void mapsOnlySharedMemory();
 #endif
 };
 
@@ -339,6 +342,39 @@ void PipeWireGeometryTest::iccStaticInterlaced()
 }
 
 #ifdef MISTERCAST_VULKAN_VIDEO
+void PipeWireGeometryTest::mapsOnlySharedMemory()
+{
+    auto mailbox = std::make_unique<FrameMailbox>();
+    auto capture = std::make_unique<PipeWireVideoCapture>(*mailbox);
+    const int fd = memfd_create("mistercast-shm-test", MFD_CLOEXEC);
+    QVERIFY(fd >= 0);
+    struct CloseFd { int fd; ~CloseFd() { close(fd); } } owner{fd};
+    const auto pageSize = sysconf(_SC_PAGESIZE);
+    QVERIFY(pageSize > 0);
+    QCOMPARE(ftruncate(fd, 2*pageSize), 0);
+    const std::uint8_t value = 173;
+    QCOMPARE(pwrite(fd, &value, sizeof(value), pageSize), ssize_t{1});
+    pw_buffer buffer{};
+    spa_data data{};
+    data.type = SPA_DATA_DmaBuf;
+    data.flags = SPA_DATA_FLAG_MAPPABLE;
+    data.fd = fd;
+    data.mapoffset = pageSize;
+    data.maxsize = pageSize;
+    PipeWireVideoCapture::onAddBuffer(capture.get(), &buffer);
+    QVERIFY(!capture->hostPixels(&buffer, data));
+    data.type = SPA_DATA_MemFd;
+    data.maxsize = pageSize + 1;
+    QVERIFY(!capture->hostPixels(&buffer, data));
+    data.maxsize = pageSize;
+    const auto* mapped = capture->hostPixels(&buffer, data);
+    QVERIFY(mapped);
+    QCOMPARE(*mapped, value);
+    QCOMPARE(capture->hostPixels(&buffer, data), mapped);
+    PipeWireVideoCapture::onRemoveBuffer(capture.get(), &buffer);
+    QVERIFY(!capture->hostPixels(&buffer, data));
+}
+
 void PipeWireGeometryTest::vulkanQueueRerendersLatestSourceInNewMode()
 {
     GpuVideoOptions options;

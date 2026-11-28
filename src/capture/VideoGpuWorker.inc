@@ -13,7 +13,7 @@ struct PipeWireVideoCapture::GpuWorker {
             const bool lock = !pw_thread_loop_in_thread(capture.loop_);
             if (lock) pw_thread_loop_lock(capture.loop_);
             const auto found = capture.registeredBuffers_.find(buffer);
-            if (found != capture.registeredBuffers_.end() && found->second == bufferId)
+            if (found != capture.registeredBuffers_.end() && found->second.id == bufferId)
                 pw_stream_queue_buffer(capture.stream_, buffer);
             if (lock) pw_thread_loop_unlock(capture.loop_);
             close(image.fd);

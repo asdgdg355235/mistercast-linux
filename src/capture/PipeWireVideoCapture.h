@@ -144,7 +144,17 @@ private:
     void startGpuWorker(std::unique_ptr<GpuVideo> context, const GpuVideoOptions&);
     bool enqueueGpuFrame(const SourceFrame*, FrameMailbox::Clock::time_point);
     std::vector<std::uint8_t> sharedFormat_;
-    std::unordered_map<pw_buffer*, std::uint64_t> registeredBuffers_;
+    struct RegisteredBuffer {
+        explicit RegisteredBuffer(std::uint64_t id) : id(id) {}
+        ~RegisteredBuffer();
+        RegisteredBuffer(const RegisteredBuffer&) = delete;
+        RegisteredBuffer& operator=(const RegisteredBuffer&) = delete;
+        std::uint64_t id;
+        const std::uint8_t* pixels{};
+        std::size_t bytes{};
+    };
+    const std::uint8_t* hostPixels(pw_buffer*, const spa_data&);
+    std::unordered_map<pw_buffer*, RegisteredBuffer> registeredBuffers_;
     std::uint64_t nextBufferId_{};
     bool modifierNegotiated_{}, dmaAdvertised_{};
 #endif
