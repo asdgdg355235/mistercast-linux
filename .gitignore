@@ -5,3 +5,5 @@
 /packaging/*.pkg.tar.*
 *.webm
 *.mkv
+
+__pycache__/

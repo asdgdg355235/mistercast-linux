@@ -1,0 +1,173 @@
+#version 450
+layout(local_size_x_id=0) in;
+layout(constant_id=1) const uint operation=1; // 0 unpack, 1 FIR, 2 pack
+layout(set=0,binding=0,std430) readonly buffer Input { uint src[]; };
+layout(set=0,binding=1,std430) writeonly buffer Output { uint dst[]; };
+layout(set=0,binding=2,std430) readonly buffer Plan { uint data[]; };
+#ifdef AVIR_STORAGE_IMAGE
+layout(set=0,binding=3,rgba32f) uniform image2D intermediate;
+#endif
+layout(push_constant) uniform Params {
+    uint count, width, srcWidth, channels;
+    uint bits, gamma, alpha, vertical;
+    uint rowBase, weightBase, samples, tiles;
+} p;
+
+float encodeSRGB(float x) {
+    if (x<=0.0031308) return 12.92*x;
+    float s=sqrt(x), t=sqrt(s);
+    return 1.055*(0.000213364515060263 + 0.0149409239419218*x +
+        0.433973412731747*s + t*(0.659628181609715*sqrt(t) -
+        0.0380957908841466 - 0.0706476137208521*s)) - 0.055;
+}
+// The fused horizontal pass decodes one packed source pixel per tap.
+// Four lanes share its coefficient and use one aligned intermediate pixel.
+vec4 decodePixel(uint pixel, uint mask, uint perWord) {
+    if (operation==7) {
+        // The second word exists exactly when the three source bytes cross
+        // a word boundary. This also handles the final padded input word.
+        uint start=3*pixel, shift=(start&3u)*8;
+        uint rgb=src[start>>2]>>shift;
+        if (shift>8) rgb|=src[(start>>2)+1]<<(32-shift);
+        return vec4(rgb&255u,(rgb>>8)&255u,(rgb>>16)&255u,0);
+    }
+    uint start=pixel*p.channels;
+    uvec4 code=uvec4(0);
+    if (p.bits==8 && p.channels==4) {
+        code=(uvec4(src[pixel]) >> uvec4(0,8,16,24)) & 255u;
+    } else {
+        for (uint j=0;j<p.channels;++j) {
+            uint k=start+j;
+            code[j]=(src[k/perWord] >> ((k%perWord)*p.bits)) & mask;
+        }
+    }
+    vec4 v=vec4(code);
+    if (p.gamma!=0) {
+        for (uint j=0;j<p.channels;++j)
+            v[j]=j==p.alpha ? v[j]*(1.0/float(mask)) : uintBitsToFloat(data[code[j]]);
+    }
+    return v;
+}
+// Tiled horizontal gathering decodes each source pixel once per workgroup.
+layout(constant_id=2) const uint tilePixels=1024;
+shared vec4 tile[tilePixels];
+void horizontal() {
+    uint block=gl_WorkGroupID.x, y=gl_WorkGroupID.y;
+    uint x=gl_GlobalInvocationID.x, lane=gl_LocalInvocationID.x;
+    uint start=data[p.tiles+2*block], length=data[p.tiles+2*block+1];
+    uint mask=(1u<<p.bits)-1u, perWord=32/p.bits;
+    bool fits=length<=tilePixels;
+    if (fits) {
+        for (uint k=lane;k<length;k+=gl_WorkGroupSize.x)
+            tile[k]=decodePixel(y*p.srcWidth+start+k,mask,perWord);
+    }
+    barrier();
+    if (x>=p.width) return;
+    uint row=p.rowBase+3*x;
+    uint first=data[row], w=p.weightBase+data[row+1], n=data[row+2];
+    vec4 value=vec4(0);
+    if (fits) {
+        for (uint k=0;k<n;++k) value=fma(tile[first-start+k],vec4(uintBitsToFloat(data[w+k])),value);
+    } else {
+        for (uint k=0;k<n;++k) value=fma(decodePixel(y*p.srcWidth+first+k,mask,perWord),
+                                            vec4(uintBitsToFloat(data[w+k])),value);
+    }
+#ifdef AVIR_STORAGE_IMAGE
+    imageStore(intermediate,ivec2(x,y),value);
+#else
+    uint b=4*(y*p.width+x);
+    for (uint j=0;j<4;++j) dst[b+j]=floatBitsToUint(value[j]);
+#endif
+}
+vec4 intermediatePixel(uint x,uint y) {
+#ifdef AVIR_STORAGE_IMAGE
+    return imageLoad(intermediate,ivec2(x,y));
+#else
+    uint b=(y*p.srcWidth+x)*4;
+    return uintBitsToFloat(uvec4(src[b],src[b+1],src[b+2],src[b+3]));
+#endif
+}
+uvec3 rgb8(vec4 v) {
+    return uvec3(clamp(v.xyz+0.5,vec3(0),vec3(255)));
+}
+// Four RGB8 pixels occupy three whole words. A work item owns all three,
+// including the final partial word, even when four pixels straddle two rows.
+void verticalRGB8(uint index) {
+    uint pixel=index*4, x=pixel%p.width, y=pixel/p.width;
+    uint pixels=p.samples/3;
+    vec4 a=vec4(0), b=vec4(0), c=vec4(0), d=vec4(0);
+    if (p.width-x>=4) {
+        uint row=p.rowBase+3*y, first=data[row], w=p.weightBase+data[row+1], n=data[row+2];
+        for (uint k=0;k<n;++k) {
+            vec4 tap=vec4(uintBitsToFloat(data[w+k]));
+            a=fma(intermediatePixel(x,first+k),tap,a);
+            b=fma(intermediatePixel(x+1,first+k),tap,b);
+            c=fma(intermediatePixel(x+2,first+k),tap,c);
+            d=fma(intermediatePixel(x+3,first+k),tap,d);
+        }
+    } else {
+        vec4 values[4];
+        for (uint j=0;j<4;++j) {
+            vec4 v=vec4(0);
+            if (pixel+j<pixels) {
+                uint col=(pixel+j)%p.width, row=p.rowBase+3*((pixel+j)/p.width);
+                uint first=data[row], w=p.weightBase+data[row+1], n=data[row+2];
+                for (uint k=0;k<n;++k)
+                    v=fma(intermediatePixel(col,first+k),vec4(uintBitsToFloat(data[w+k])),v);
+            }
+            values[j]=v;
+        }
+        a=values[0]; b=values[1]; c=values[2]; d=values[3];
+    }
+    uvec3 A=rgb8(a), B=rgb8(b), C=rgb8(c), D=rgb8(d);
+    uint base=index*3, words=(p.samples+3)/4;
+    dst[base]=A.x|(A.y<<8)|(A.z<<16)|(B.x<<24);
+    if (base+1<words) dst[base+1]=B.y|(B.z<<8)|(C.x<<16)|(C.y<<24);
+    if (base+2<words) dst[base+2]=C.z|(D.x<<8)|(D.y<<16)|(D.z<<24);
+}
+void main() {
+    if (operation==3 || operation==7) {horizontal(); return;}
+    uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x;
+    if (i >= p.count) return;
+    if (operation==6) {verticalRGB8(i); return;}
+    uint perWord=32/p.bits, mask=(1u<<p.bits)-1u;
+    if (operation==0) {
+        uint v=(src[i/perWord] >> ((i%perWord)*p.bits)) & mask;
+        float sampleValue=float(v);
+        if (p.gamma!=0)
+            sampleValue = i%p.channels==p.alpha ? float(v)*(1.0/float(mask)) : uintBitsToFloat(data[v]);
+        dst[i]=floatBitsToUint(sampleValue);
+    } else if (operation==2) {
+        uint packed=0;
+        for (uint j=0; j<perWord; ++j) {
+            uint k=i*perWord+j;
+            if (k>=p.samples) break;
+            float v=uintBitsToFloat(src[k]);
+            if (p.gamma!=0) v=(k%p.channels==p.alpha ? v : encodeSRGB(v))*float(mask);
+            packed |= uint(clamp(v+0.5,0.0,float(mask))) << (j*p.bits);
+        }
+        dst[i]=packed;
+    } else if (operation==4 || operation==5) {
+        uint x=i%p.width, y=i/p.width, row=p.rowBase+3*(p.vertical!=0 ? y : x);
+        uint w=p.weightBase+data[row+1], n=data[row+2], first=data[row];
+        vec4 value=vec4(0);
+        for (uint k=0;k<n;++k) {
+            vec4 v=(operation==4 || p.vertical!=0) ? intermediatePixel(x,first+k)
+                                                  : intermediatePixel(first+k,y);
+            value=fma(v,vec4(uintBitsToFloat(data[w+k])),value);
+        }
+        uint lanes=operation==5 ? 4 : p.channels;
+        for (uint j=0;j<lanes;++j) dst[i*lanes+j]=floatBitsToUint(value[j]);
+    } else {
+        uint pixel=i/p.channels, y=pixel/p.width, x=pixel%p.width;
+        uint row=p.rowBase+3*(p.vertical!=0 ? y : x);
+        uint first=data[row], w=p.weightBase+data[row+1], n=data[row+2];
+        uint base=p.vertical!=0 ? first*p.srcWidth+x : y*p.srcWidth+first;
+        uint index=base*p.channels+i%p.channels;
+        uint stride=(p.vertical!=0 ? p.srcWidth : 1)*p.channels;
+        float value=0;
+        for (uint k=0; k<n; ++k,index+=stride)
+            value=fma(uintBitsToFloat(src[index]),uintBitsToFloat(data[w+k]),value);
+        dst[i]=floatBitsToUint(value);
+    }
+}
