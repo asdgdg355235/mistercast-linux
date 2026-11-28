@@ -72,6 +72,40 @@ int main()
             }
         }
     }
+    // Compare all capture layouts with padded source rows, and exercise the
+    // other two workgroup widths against the same CPU reference.
+    for (const unsigned group : {32u, 128u}) {
+        GpuVideoOptions groupOptions;
+        groupOptions.workgroup = group;
+        GpuVideo layoutGpu(groupOptions, true);
+        const Modeline mode{.name={}, .hActive=37, .vActive=29};
+        GpuVideoSettings layout{mode, {}, {}, {}, {}, groupOptions};
+        const PixelFormat formats[] = {PixelFormat::Bgr, PixelFormat::Rgb, PixelFormat::Bgrx,
+            PixelFormat::Rgbx, PixelFormat::Bgra, PixelFormat::Rgba};
+        for (const auto format : formats) {
+            const unsigned channels = format == PixelFormat::Bgr || format == PixelFormat::Rgb ? 3 : 4;
+            constexpr unsigned width = 52, height = 39;
+            const auto pitch = (width + 4) * channels;
+            std::vector<std::uint8_t> data(pitch*height);
+            std::generate(data.begin(), data.end(), [&] { return noise() >> 24; });
+            const SourceFrame frame{data.data(), width, height, static_cast<int>(pitch), format};
+            std::vector<std::uint8_t> expected(mode.fullFrameBytes());
+            if (!GpuVideo::cpuResize(frame, layout, expected)) return 1;
+            layoutGpu.upload(frame);
+            const auto slot = layoutGpu.submit(layout);
+            const auto actual = layoutGpu.completed(slot, true);
+            if (actual.size() != expected.size()) return 1;
+            unsigned total = 0;
+            for (unsigned i = 0; i < actual.size(); ++i) {
+                const unsigned error = std::abs(int(actual[i]) - int(expected[i]));
+                if (error > 1) return 1;
+                total += error;
+            }
+            if (double(total) / expected.size() > .001) return 1;
+            layoutGpu.release(slot);
+        }
+    }
+
     // Match the LittleCMS reference byte for byte at the BGR8 stage. Reuse
     // one uploaded frame when changing calibration and replacing the profile.
     options = {};
