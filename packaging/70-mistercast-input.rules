@@ -7,3 +7,6 @@ SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="MiSTerCast Gamepad 1", SYMLI
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="MiSTerCast Gamepad 2", SYMLINK+="input/by-id/mistercast-gamepad-2-event-joystick"
 SUBSYSTEM=="input", KERNEL=="js*", ATTRS{name}=="MiSTerCast Gamepad 1", SYMLINK+="input/by-id/mistercast-gamepad-1-joystick"
 SUBSYSTEM=="input", KERNEL=="js*", ATTRS{name}=="MiSTerCast Gamepad 2", SYMLINK+="input/by-id/mistercast-gamepad-2-joystick"
+# The desktop session and evtest can locate the forwarded keyboard and mouse.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="MiSTerCast Keyboard", ENV{ID_INPUT_KEYBOARD}="1", TAG+="uaccess", SYMLINK+="input/by-id/mistercast-keyboard-event-kbd"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="MiSTerCast Mouse", ENV{ID_INPUT_MOUSE}="1", TAG+="uaccess", SYMLINK+="input/by-id/mistercast-mouse-event-mouse"

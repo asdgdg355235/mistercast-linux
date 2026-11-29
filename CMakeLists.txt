@@ -47,6 +47,9 @@ target_include_directories(switchres_calculator SYSTEM PUBLIC third_party/switch
 set_target_properties(switchres_calculator PROPERTIES CXX_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
 
 add_library(mistercast_core
+    src/input/Ps2Input.cpp
+    src/input/Ps2Input.h
+    src/input/ControllerMapping.h
     src/input/VirtualGamepad.cpp
     src/input/VirtualGamepad.h
     src/input/ControllerInput.cpp
@@ -250,14 +253,22 @@ if(BUILD_TESTING)
         set_tests_properties(crt_geometry_rtl PROPERTIES LABELS integration TIMEOUT 300)
     endif()
 
+    add_executable(ps2_input_test tests/Ps2InputTest.cpp)
+    target_link_libraries(ps2_input_test PRIVATE mistercast_core)
+    target_compile_options(ps2_input_test PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME ps2_input COMMAND ps2_input_test)
+    set_tests_properties(ps2_input PROPERTIES TIMEOUT 10 LABELS unit)
+
     add_executable(real_gamepad_test tests/RealGamepadTest.cpp)
     target_link_libraries(real_gamepad_test PRIVATE mistercast_core ${CMAKE_DL_LIBS})
     target_compile_options(real_gamepad_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME real_gamepad COMMAND real_gamepad_test)
+    add_test(NAME sdl_gamepad_mapping COMMAND real_gamepad_test --sdl-mapping-only)
+    set_tests_properties(sdl_gamepad_mapping PROPERTIES TIMEOUT 10 LABELS integration)
     set_tests_properties(real_gamepad PROPERTIES TIMEOUT 10 SKIP_RETURN_CODE 77 LABELS "hardware;integration")
     add_executable(virtual_gamepad_test tests/VirtualGamepadTest.cpp)
     target_link_libraries(virtual_gamepad_test PRIVATE mistercast_core)
-    target_link_options(virtual_gamepad_test PRIVATE -Wl,--wrap=open -Wl,--wrap=close -Wl,--wrap=write -Wl,--wrap=ioctl)
+    target_link_options(virtual_gamepad_test PRIVATE -Wl,--wrap=open -Wl,--wrap=close -Wl,--wrap=write -Wl,--wrap=ioctl -Wl,--wrap=recvfrom)
     target_compile_options(virtual_gamepad_test PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME virtual_gamepad COMMAND virtual_gamepad_test)
     set_tests_properties(virtual_gamepad PROPERTIES TIMEOUT 15 LABELS "unit;integration")
@@ -323,7 +334,7 @@ install(FILES packaging/mistercast.desktop
     DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES resources/mistercast.svg
     DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
-install(FILES README.md docs/linux-gamepads.md docs/crt-geometry.md docs/icc-color.md docs/content-viewport.md
+install(FILES README.md docs/linux-gamepads.md docs/linux-input.md docs/crt-geometry.md docs/icc-color.md docs/content-viewport.md
     packaging/70-mistercast-input.rules
     DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES COPYING LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})

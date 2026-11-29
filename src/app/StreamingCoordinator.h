@@ -26,8 +26,11 @@ public:
     void selectSource();
     void startStreaming(std::string host, bool audioEnabled,
                         bool controllerEnabled = false, std::string mpvIpcPath = {},
-                        bool systemGamepads = false, std::string networkAdapter = {});
+                        bool systemGamepads = false, std::string networkAdapter = {},
+                        DesktopForwarding desktop = {});
     void stopStreaming();
+    void setDesktopForwarding(DesktopForwarding settings);
+    void setSystemGamepads(bool enabled);
     void setGamepadSlots(unsigned mask) { controller_.setGamepadSlots(mask); }
     void shutdown();
     void configureOutput(const Modeline& manual, std::optional<CrtRequest> automatic,

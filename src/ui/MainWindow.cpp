@@ -84,6 +84,7 @@ MainWindow::MainWindow(QWidget* parent)
     audioCheck_->setChecked(settings.value(QStringLiteral("audio"), true).toBool());
     form->addRow(QString(), audioCheck_);
     gamepadCheck_ = new QCheckBox(QStringLiteral("Forward MiSTer controllers as Linux gamepads"), connectionGroup);
+    gamepadCheck_->setObjectName(QStringLiteral("systemGamepads"));
     gamepadCheck_->setChecked(settings.value(QStringLiteral("systemGamepads"), false).toBool());
     gamepadCheck_->setToolTip(QStringLiteral("System-wide uinput gamepads during streaming. Replaces direct mpv mappings."));
     form->addRow(QString(), gamepadCheck_);
@@ -98,6 +99,7 @@ MainWindow::MainWindow(QWidget* parent)
     form->addRow(QStringLiteral("Active Linux gamepads"), gamepadSlots_);
     const auto applySlots = [this] {
         streaming_.setGamepadSlots(gamepadSlots_->currentData().toUInt());
+        QSettings().setValue(QStringLiteral("gamepadSlots"), gamepadSlots_->currentData());
     };
     connect(gamepadSlots_, &QComboBox::currentIndexChanged, this, applySlots);
     applySlots();
@@ -108,6 +110,8 @@ MainWindow::MainWindow(QWidget* parent)
     connect(gamepadCheck_, &QCheckBox::toggled, this, [this](bool enabled) {
         gamepadSlots_->setEnabled(enabled);
         if (enabled) controllerCheck_->setChecked(false);
+        QSettings().setValue(QStringLiteral("systemGamepads"), enabled);
+        if (!streaming_.streaming() || inputWorkerReady_) streaming_.setSystemGamepads(enabled);
     });
     connect(controllerCheck_, &QCheckBox::toggled, this, [this](bool enabled) {
         if (enabled) gamepadCheck_->setChecked(false);
@@ -116,6 +120,34 @@ MainWindow::MainWindow(QWidget* parent)
     mpvIpcEdit_->setPlaceholderText(QStringLiteral("Absolute path passed to mpv --input-ipc-server"));
     mpvIpcEdit_->setText(settings.value(QStringLiteral("mpvIpcPath")).toString());
     form->addRow(QStringLiteral("mpv IPC socket"), mpvIpcEdit_);
+    keyboardCheck_ = new QCheckBox(tr("Forward MiSTer keyboard"), connectionGroup);
+    mouseCheck_ = new QCheckBox(tr("Forward MiSTer mouse"), connectionGroup);
+    keyboardCheck_->setObjectName(QStringLiteral("forwardKeyboard"));
+    mouseCheck_->setObjectName(QStringLiteral("forwardMouse"));
+    keyboardCheck_->setChecked(settings.value(QStringLiteral("forwardKeyboard"), false).toBool());
+    mouseCheck_->setChecked(settings.value(QStringLiteral("forwardMouse"), false).toBool());
+    form->addRow(QString(), keyboardCheck_);
+    form->addRow(QString(), mouseCheck_);
+    mouseSensitivity_ = new QSpinBox(connectionGroup);
+    mouseSensitivity_->setObjectName(QStringLiteral("mouseSensitivity"));
+    mouseSensitivity_->setRange(25, 400);
+    mouseSensitivity_->setSuffix(QStringLiteral("%"));
+    mouseSensitivity_->setValue(settings.value(QStringLiteral("mouseSensitivity"), 100).toInt());
+    mouseSensitivity_->setEnabled(mouseCheck_->isChecked());
+    form->addRow(tr("Mouse sensitivity"), mouseSensitivity_);
+    const auto applyDesktop = [this] {
+        const DesktopForwarding desktop{keyboardCheck_->isChecked(), mouseCheck_->isChecked(),
+                                         static_cast<unsigned>(mouseSensitivity_->value())};
+        QSettings inputSettings;
+        inputSettings.setValue(QStringLiteral("forwardKeyboard"), desktop.keyboard);
+        inputSettings.setValue(QStringLiteral("forwardMouse"), desktop.mouse);
+        inputSettings.setValue(QStringLiteral("mouseSensitivity"), desktop.mousePercent);
+        mouseSensitivity_->setEnabled(desktop.mouse);
+        if (!streaming_.streaming() || inputWorkerReady_) streaming_.setDesktopForwarding(desktop);
+    };
+    connect(keyboardCheck_, &QCheckBox::toggled, this, applyDesktop);
+    connect(mouseCheck_, &QCheckBox::toggled, this, applyDesktop);
+    connect(mouseSensitivity_, &QSpinBox::valueChanged, this, applyDesktop);
     new IccProfileControls(*form, [this](IccProcessingSettings icc) {
         streaming_.setIccSettings(std::move(icc));
     });
@@ -341,6 +373,8 @@ MainWindow::MainWindow(QWidget* parent)
         });
     connect(&streaming_, &StreamingCoordinator::streamConnecting, this,
         [this](bool audioEnabled) {
+            inputWorkerReady_ = false;
+            nativeInputRegistered_ = gamepadCheck_->isChecked() || keyboardCheck_->isChecked() || mouseCheck_->isChecked();
             networkAdapter_->setEnabled(false);
             streamStatus_->setText(QStringLiteral("Stream: connecting..."));
             latencyStatus_->setText(QStringLiteral("Latency metrics: collecting..."));
@@ -350,11 +384,13 @@ MainWindow::MainWindow(QWidget* parent)
             fpgaStatus_->setText(QStringLiteral("FPGA delivery: collecting..."));
         });
     connect(&streaming_, &StreamingCoordinator::streamStarted, this, [this] {
+        inputWorkerReady_ = true;
         streamStatus_->setText(QStringLiteral("Stream: connected"));
         appendStatus(QStringLiteral("Groovy_MiSTer acknowledged the stream"));
         updateControls();
     });
     connect(&streaming_, &StreamingCoordinator::streamStopped, this, [this] {
+        inputWorkerReady_ = false;
         streamStatus_->setText(QStringLiteral("Stream: idle"));
         updateControls();
     });
@@ -511,11 +547,13 @@ void MainWindow::startStreaming()
         return;
     }
 
+    const DesktopForwarding desktop{keyboardCheck_->isChecked(), mouseCheck_->isChecked(),
+                                     static_cast<unsigned>(mouseSensitivity_->value())};
     streaming_.startStreaming(
         hostEdit_->text().trimmed().toStdString(),
         audioCheck_->isChecked(), controllerCheck_->isChecked(),
         mpvIpcEdit_->text().trimmed().toStdString(), gamepadCheck_->isChecked(),
-        networkAdapter_->currentData().toString().toStdString());
+        networkAdapter_->currentData().toString().toStdString(), desktop);
 
     updateControls();
 }
@@ -550,7 +588,11 @@ void MainWindow::updateControls()
     networkAdapter_->setEnabled(!streaming);
     audioCheck_->setEnabled(!streaming);
     controllerCheck_->setEnabled(!streaming);
-    gamepadCheck_->setEnabled(!streaming);
+    const bool canConfigureNative = !streaming || (nativeInputRegistered_ && inputWorkerReady_);
+    gamepadCheck_->setEnabled(canConfigureNative && (!streaming || !controllerCheck_->isChecked()));
+    keyboardCheck_->setEnabled(canConfigureNative);
+    mouseCheck_->setEnabled(canConfigureNative);
+    mouseSensitivity_->setEnabled(canConfigureNative && mouseCheck_->isChecked());
     mpvIpcEdit_->setEnabled(!streaming);
 }
 

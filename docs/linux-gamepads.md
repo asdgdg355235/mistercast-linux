@@ -1,5 +1,8 @@
 # Linux virtual gamepads
 
+See [Linux input forwarding](linux-input.md) for current setup, SDL mappings,
+keyboard & mouse support, and shared receiver diagnostics.
+
 Enable **Forward MiSTer controllers as Linux gamepads** in the Connection panel.
 This Qt option is saved as `systemGamepads` in QSettings. It applies to the next
 stream & disables the direct mpv mapper. No mpv process or IPC socket is needed.
@@ -46,7 +49,7 @@ Each accepted snapshot describes two slots. Both `MiSTerCast Gamepad 1` &
 `MiSTerCast Gamepad 2` are created on the first accepted snapshot. The protocol
 has no presence flag, so an unused slot also appears as a neutral device.
 Identification uses `BUS_VIRTUAL`, vendor/product `0000:0000`, version `0001` &
-a per-session endpoint/slot physical path. No commercial controller is copied.
+a per-peer endpoint/slot physical path. No commercial controller is copied.
 Devices persist through ordinary unchanged input. A mode change recreates them
 with the corresponding capabilities. No rumble or force feedback is advertised.
 

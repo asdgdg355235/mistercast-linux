@@ -29,6 +29,8 @@ public:
 
     bool start(StreamConfig config);
     void stop();
+    void setDesktopForwarding(DesktopForwarding settings) { controllerInput_.setDesktopForwarding(settings); }
+    void setSystemGamepads(bool enabled) { controllerInput_.setSystemGamepads(enabled); }
     void setGamepadSlots(unsigned mask) { controllerInput_.setGamepadSlots(mask); }
     [[nodiscard]] bool running() const { return running_.load(); }
 

@@ -6,6 +6,9 @@
 #include <vector>
 
 namespace mistercast {
+std::string gamepadName(unsigned slot);
+std::string sdlGamepadGuid(unsigned slot);
+std::string sdlGamepadMapping(unsigned slot, bool analog);
 struct GamepadState {
     std::uint16_t buttons{};
     std::array<int, 4> axes{};

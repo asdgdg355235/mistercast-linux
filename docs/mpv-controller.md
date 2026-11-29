@@ -25,7 +25,7 @@ before changing them. Socket setup errors are logged without stopping video.
 
 | Groovy input | Mask | Native mpv command |
 | --- | --- | --- |
-| Button 1 | `0x0010` | `cycle pause` |
+| South | `0x0010` | `cycle pause` |
 | D-pad Left | `0x0002` | `seek -5 relative` |
 | D-pad Right | `0x0001` | `seek 5 relative` |
 | D-pad Up | `0x0008` | `add volume 2` |
@@ -37,7 +37,9 @@ Button 1 means the core's mapped Button 1. There is no universal physical A labe
 in the wire protocol: upstream RetroArch calls Button 1 **B**, Button 2 **A**,
 Buttons 5/6 **Select/Start**, & Buttons 7/8 **L/R**. Map the desired physical A
 button to core Button 1 for this feature. Buttons 2 through 6 & 9/10 are unbound.
-Analog axes, keyboard & mouse packets do not control playback.
+The direct mpv mapper uses controller buttons. Keyboard & mouse passthrough
+can share this connection and appear as system input devices. See
+[Linux input forwarding](linux-input.md).
 
 Seek steps are 5 seconds; volume steps are 2 mpv volume units. D-pad presses act
 immediately, then repeat after 400 ms at 150 ms intervals. A delayed worker tick
@@ -111,15 +113,13 @@ No video/audio transport code or UDP 32100 protocol is changed.
 
 Groovy has no controller-disconnect flag or session ID in these packets. Its
 idle keepalive is 2700 blits, about 45 seconds at 60 Hz or 54 seconds at 50 Hz.
-The receiver clears held state after 60 seconds without a newer valid snapshot;
+At 60 blits/s the receiver clears held state after 60 seconds without a newer snapshot;
 the first recovered snapshot establishes a baseline with held buttons suppressed
 until release. Restarting a stream resets this state immediately.
 
 A lost release can therefore repeat until the next snapshot or the 60-second
 timeout. A short timeout would also cancel legitimate holds because upstream
-does not send frequent unchanged snapshots. At output rates below 45 blits per
-second, the watchdog can expire between idle keepalives; release & press again
-to resume. Same-frame event-order wrap is rejected, matching upstream. No epoch
+does not send frequent unchanged snapshots. The receiver extends that timeout at lower blit rates. Same-frame event-order wrap is rejected, matching upstream. No epoch
 field exists to distinguish a restarted sender from delayed packets; recovery
 after a counter reset uses the inactivity timeout or an explicit session restart.
 

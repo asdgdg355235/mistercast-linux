@@ -64,6 +64,11 @@ private:
     QCheckBox* audioCheck_{};
     QCheckBox* controllerCheck_{};
     QCheckBox* gamepadCheck_{};
+    QCheckBox* keyboardCheck_{};
+    QCheckBox* mouseCheck_{};
+    QSpinBox* mouseSensitivity_{};
+    bool nativeInputRegistered_{};
+    bool inputWorkerReady_{};
     QComboBox* gamepadSlots_{};
     QLineEdit* mpvIpcEdit_{};
     QCheckBox* diagnosticsCheck_{};

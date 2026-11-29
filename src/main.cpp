@@ -1,5 +1,6 @@
 #include "core/AudioFrameCadence.h"
 #include "core/Modeline.h"
+#include "input/VirtualGamepad.h"
 #include "stream/GroovyMister.h"
 #include "ui/MainWindow.h"
 
@@ -184,6 +185,16 @@ int runPattern(const std::string& host, bool tone)
 
 int main(int argc, char* argv[])
 {
+    if (argc == 3 && std::string_view(argv[1]) == "--sdl-mappings") {
+        const std::string_view mode = argv[2];
+        if (mode != "analog" && mode != "digital") {
+            std::cerr << "--sdl-mappings requires analog or digital\n";
+            return 1;
+        }
+        for (unsigned slot = 0; slot < 2; ++slot)
+            std::cout << mistercast::sdlGamepadMapping(slot, mode == "analog") << '\n';
+        return 0;
+    }
     QApplication application(argc, argv);
     QApplication::setApplicationName("MiSTerCast");
     QApplication::setOrganizationName("MiSTerCast");
@@ -191,6 +202,7 @@ int main(int argc, char* argv[])
     QCommandLineParser parser;
     parser.setApplicationDescription("Low-latency Wayland desktop streaming to Groovy_MiSTer");
     parser.addHelpOption();
+    parser.addOption(QCommandLineOption("sdl-mappings", "Print SDL mappings for both gamepads.", "analog|digital"));
     QCommandLineOption patternOption(
         QStringList{"p", "pattern"},
         "Stream a generated 320x240p60 latency pattern to HOST.",
@@ -203,6 +215,9 @@ int main(int argc, char* argv[])
     parser.addOption(toneOption);
     parser.process(application);
 
+    if (parser.isSet("sdl-mappings")) {
+        parser.showHelp(1);
+    }
     if (parser.isSet(patternOption)) {
         return runPattern(parser.value(patternOption).toStdString(), false);
     }

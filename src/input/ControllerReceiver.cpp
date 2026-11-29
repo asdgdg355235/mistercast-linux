@@ -1,6 +1,7 @@
 #include "input/ControllerReceiver.h"
 #include "input/ControllerInput.h"
 #include "input/MpvIpc.h"
+#include "input/Ps2Input.h"
 #include "input/VirtualGamepad.h"
 #include "net/UdpSocket.h"
 #include <sys/file.h>
@@ -33,13 +34,22 @@ void ControllerReceiver::stop()
 }
 bool ControllerReceiver::start(const std::string& host, const std::string& path,
                                Warning report, std::string& error, std::uint16_t port,
-                               bool systemGamepads, double blitsPerSecond, const UdpRoute* mediaRoute)
+                               bool systemGamepads, double blitsPerSecond, const UdpRoute* mediaRoute,
+                               DesktopForwarding desktop)
 {
     stop();
     error.clear();
-    if (!systemGamepads && (path.empty() || path.front() != '/' || path.size() >= 108)) {
-        error = "mpv IPC requires an absolute socket path shorter than 108 bytes";
-        return false;
+    setDesktopForwarding(desktop);
+    setSystemGamepads(systemGamepads);
+    const bool extendedRegistration = systemGamepads || desktop.enabled();
+    const bool mpv = !systemGamepads && !path.empty() && path.front() == '/' && path.size() < 108;
+    if (!mpv && !systemGamepads && (!desktop.enabled() || !path.empty())) {
+        const auto message = "mpv IPC requires an absolute socket path shorter than 108 bytes";
+        if (!desktop.enabled()) {
+            error = message;
+            return false;
+        }
+        if (report) report(message);
     }
     UdpRoute route;
     // Keep the receiver unconnected so wrong-source packets can be counted.
@@ -68,9 +78,9 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
     Socket udp{openBoundUdp(route, error)};
     if (udp.fd < 0) return false;
     // Register once before CMD_INIT. Legacy servers consume just the first
-    // byte of this datagram. mpv keeps the original one-byte request.
+    // byte of this datagram. Standalone mpv keeps the one-byte request.
     constexpr std::array<std::uint8_t, 1> legacyRegistration{0};
-    const std::span<const std::uint8_t> registration = systemGamepads
+    const std::span<const std::uint8_t> registration = extendedRegistration
         ? std::span<const std::uint8_t>(TriggerRegistration)
         : std::span<const std::uint8_t>(legacyRegistration);
     const auto sent = ::sendto(udp.fd, registration.data(), registration.size(), MSG_NOSIGNAL,
@@ -84,44 +94,89 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
     if (report) {
         report("Controller UDP " + endpoint + ". Registration sent, awaiting a valid snapshot.");
     }
-    const auto gamepadEndpoint = udpEndpoint(route.local) + " peer " + host + ":" + std::to_string(port);
+    const auto gamepadEndpoint = udpEndpoint(peer);
     try {
         thread_ = std::jthread([this, fd = udp.fd, owner = ownership.fd, path, endpoint,
-                               gamepadEndpoint, systemGamepads, blitsPerSecond, peer,
+                               gamepadEndpoint, extendedRegistration, mpv, blitsPerSecond, peer,
                                report = std::move(report)](std::stop_token stop) {
             Socket socket{fd};
             Socket ownerSocket{owner};
-            ControllerInput input;
-            GamepadInput gamepadInput(controllerTimeout(blitsPerSecond));
+            const auto timeout = controllerTimeout(blitsPerSecond);
+            ControllerInput input(timeout);
+            GamepadInput gamepadInput(timeout);
+            const auto desktopTimeout = correctedPs2Timeout(blitsPerSecond);
+            Ps2Input ps2Input(timeout, desktopTimeout);
+            VirtualDesktopInput keyboard(VirtualDesktopInput::Kind::Keyboard);
+            VirtualDesktopInput mouse(VirtualDesktopInput::Kind::Mouse);
+            Ps2Packet desktopState;
+            auto keyboardRetry = Clock::time_point{}, mouseRetry = Clock::time_point{};
+            bool legacyMouseReported = false;
             std::array<VirtualGamepad, 2> pads;
             std::array<Clock::time_point, 2> deviceRetry{};
             MpvIpc ipc;
             bool opened = false, ready = false;
             auto retry = Clock::time_point{};
             auto lastValid = Clock::now();
-            auto nextSummary = lastValid + ControllerInput::InputTimeout;
+            auto nextSummary = lastValid + std::chrono::seconds(5);
             auto nextError = Clock::time_point{};
-            std::uint64_t raw = 0, valid = 0, stale = 0, malformed = 0, unexpected = 0, other = 0, transitions = 0, commands = 0;
+            std::uint64_t raw = 0, valid = 0, stale = 0, malformed = 0, unexpected = 0, ps2Valid = 0, ps2Stale = 0, transitions = 0, commands = 0;
             auto notify = [&](const std::string& text) { if (report) report(text + " (Controller UDP " + endpoint + ")"); };
             auto ipcFailure = [&](const std::string& text, Clock::time_point now) {
                 ipc.close(); opened = ready = false; input.suppressHeld();
                 retry = now + std::chrono::seconds(1);
                 if (now >= nextError) { notify(text); nextError = now + std::chrono::seconds(5); }
             };
-            if (systemGamepads) notify("Controller watchdog_ms=" +
-                std::to_string(controllerTimeout(blitsPerSecond).count()));
+            notify("Input watchdog_ms=" + std::to_string(timeout.count()) +
+                " corrected_ps2_watchdog_ms=" + std::to_string(desktopTimeout.count()));
+            const auto syncDesktop = [&](Clock::time_point now) {
+                if (!active_) return;
+                const auto mode = desktopMode_.load();
+                const auto sync = [&](VirtualDesktopInput& device, bool enabled, auto& retryAt, auto update) {
+                    if (!enabled) {
+                        if (device.exists()) {
+                            device.close();
+                            notify(std::string(device.name()) + " closed");
+                        }
+                        retryAt = {};
+                        return;
+                    }
+                    if (now < retryAt) return;
+                    std::string error;
+                    if (!device.exists()) {
+                        if (!device.create(error)) {
+                            notify(error + ". Retrying in 5 seconds");
+                            retryAt = now + std::chrono::seconds(5);
+                            return;
+                        }
+                        notify(std::string(device.name()) + " ready (sysfs " + device.sysname() + ")");
+                    }
+                    if (!update(error)) {
+                        notify(error);
+                        retryAt = now + std::chrono::seconds(5);
+                    }
+                };
+                sync(keyboard, (mode & 1) && ps2Input.live(), keyboardRetry,
+                    [&](std::string& error) { return keyboard.update(desktopState.keys, error); });
+                sync(mouse, (mode & 2) && desktopState.mouse.has_value(), mouseRetry,
+                    [&](std::string& error) {
+                        return mouse.update(*desktopState.mouse, mousePercent_.load(), error);
+                    });
+            };
             auto resetPads = [&](const std::string& reason) {
                 for (auto& pad : pads) pad.close();
                 notify("Virtual gamepad slots 0/1 reset: " + reason);
             };
             auto syncPads = [&](Clock::time_point now) {
-                if (!systemGamepads || !active_ || !gamepadInput.live()) return;
+                if (!active_ || !gamepadInput.live()) return;
+                const auto selected = !mpv && systemGamepads_.load() ? gamepadSlots_.load() : 0u;
                 const auto& packet = gamepadInput.packet();
-                const auto selected = gamepadSlots_.load();
                 for (unsigned slot = 0; slot < pads.size(); ++slot) {
                     auto& pad = pads[slot];
                     if ((selected & (1u << slot)) == 0) {
-                        pad.close();
+                        if (pad.exists()) {
+                            pad.close();
+                            notify("Closed " + gamepadName(slot));
+                        }
                         deviceRetry[slot] = {};
                         continue;
                     }
@@ -134,7 +189,7 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
                             deviceRetry[slot] = now + std::chrono::seconds(5);
                             continue;
                         }
-                        notify("Created MiSTerCast Gamepad " + std::to_string(slot + 1) +
+                        notify("Created " + gamepadName(slot) +
                             " slot=" + std::to_string(slot) + " sysfs=/sys/devices/virtual/input/" + pad.sysname() +
                             (packet.analog ? " analog 8-bit" : " digital"));
                     }
@@ -147,9 +202,14 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
             while (!stop.stop_requested()) {
                 const auto now = Clock::now();
                 std::string message;
-                if (systemGamepads && gamepadInput.expire(now))
+                if (!mpv && gamepadInput.expire(now))
                     resetPads("input watchdog expired; stream restart may be needed to register again");
-                if (!systemGamepads && !opened && now >= retry) {
+                if (ps2Input.expire(now)) {
+                    desktopState = {};
+                    notify("Keyboard/mouse watchdog expired");
+                    syncDesktop(now);
+                }
+                if (mpv && !opened && now >= retry) {
                     opened = ipc.connect(path, now, message);
                     if (!opened) ipcFailure("mpv IPC disconnected: " + message, now);
                 }
@@ -183,38 +243,56 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
                             udpEndpoint(sender));
                         continue;
                     }
-                    if (n == 37 || n == 41) { ++other; continue; }
+                    if (n == 37 || n == 41) {
+                        const auto received = Clock::now();
+                        const auto packet = decodePs2Packet(std::span(bytes).first(static_cast<std::size_t>(n)));
+                        if (!ps2Input.accept(*packet, received)) { ++ps2Stale; continue; }
+                        if (++ps2Valid == 1) notify("Valid keyboard snapshot received");
+                        desktopState = *packet;
+                        if (desktopState.mouse && (desktopMode_.load() & 2) &&
+                            !desktopState.mouse->oneShot && !legacyMouseReported) {
+                            legacyMouseReported = true;
+                            notify("Legacy Groovy mouse packet: forwarding buttons only. Update Groovy for movement and wheel.");
+                        }
+                        syncDesktop(received);
+                        // Relative movement is never held for activation, device retry or a keepalive.
+                        if (desktopState.mouse) {
+                            desktopState.mouse->x = desktopState.mouse->y = desktopState.mouse->wheel = 0;
+                        }
+                        continue;
+                    }
                     const auto packet = n <= static_cast<ssize_t>(bytes.size())
-                        ? decodeControllerPacket(std::span(bytes).first(static_cast<std::size_t>(n)), systemGamepads)
+                        ? decodeControllerPacket(std::span(bytes).first(static_cast<std::size_t>(n)), extendedRegistration)
                         : std::nullopt;
                     if (!packet) {
                         if (++malformed == 1) notify("Malformed controller datagram: length=" + std::to_string(n));
                         continue;
                     }
+                    const auto received = Clock::now();
                     const auto oldPacket = gamepadInput.packet();
                     std::vector<PlaybackAction> actions;
-                    if (systemGamepads ? !gamepadInput.update(*packet, now) : !input.update(*packet, now, actions)) { ++stale; continue; }
+                    if (mpv ? !input.update(*packet, received, actions) : !gamepadInput.update(*packet, received)) { ++stale; continue; }
                     ++valid;
-                    lastValid = now;
+                    lastValid = received;
                     if (valid == 1) notify("Valid controller snapshot received");
-                    if (systemGamepads && (oldPacket.buttons != packet->buttons ||
+                    if (!mpv && (oldPacket.buttons != packet->buttons ||
                         oldPacket.axes != packet->axes || oldPacket.triggers != packet->triggers)) ++transitions;
-                    if (!systemGamepads && (input.pressed()[0] || input.pressed()[1] || input.released()[0] || input.released()[1])) ++transitions;
-                    if (systemGamepads) syncPads(now);
-                    else dispatch(actions);
+                    if (mpv && (input.pressed()[0] || input.pressed()[1] || input.released()[0] || input.released()[1])) ++transitions;
+                    if (mpv) dispatch(actions);
+                    else syncPads(received);
                 }
-                if (systemGamepads) {
-                    syncPads(now);
-                } else dispatch(input.tick(now));
+                if (mpv) dispatch(input.tick(now));
+                else syncPads(now);
+                syncDesktop(Clock::now());
                 if (now >= nextSummary) {
-                    notify(std::string(raw == 0 ? "No controller datagrams received" : "Controller reception summary") +
+                    notify(std::string(raw == 0 ? "No input datagrams received" : "Input reception summary") +
                         ": datagrams=" + std::to_string(raw) + " valid=" + std::to_string(valid) +
                         " stale=" + std::to_string(stale) + " malformed=" + std::to_string(malformed) +
-                        " unexpected=" + std::to_string(unexpected) + " ps2=" + std::to_string(other) + " transitions=" + std::to_string(transitions) +
+                        " unexpected=" + std::to_string(unexpected) + " ps2=" + std::to_string(ps2Valid) + " ps2_stale=" + std::to_string(ps2Stale) + " transitions=" + std::to_string(transitions) +
                         " commands=" + std::to_string(commands) + " last_valid_age_ms=" +
-                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now-lastValid).count()) +
-                        (valid == 0 ? "; registration receipt unconfirmed; check network filtering or restart stream to initialize registration" : ""));
-                    nextSummary = now + ControllerInput::InputTimeout;
+                        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-lastValid).count()) +
+                        (valid == 0 && ps2Valid == 0 ? "; registration receipt unconfirmed; check network filtering or restart stream to initialize registration" : ""));
+                    nextSummary = now + std::chrono::seconds(15);
                 }
                 pollfd event{socket.fd, POLLIN, 0};
                 const int polled = ::poll(&event, 1, 10);
@@ -227,7 +305,7 @@ bool ControllerReceiver::start(const std::string& host, const std::string& path,
                     nextError = now + std::chrono::seconds(5);
                 }
             }
-            if (systemGamepads) resetPads("receiver shutdown");
+            if (pads[0].exists() || pads[1].exists()) resetPads("receiver shutdown");
         });
         udp.fd = -1;
         ownership.fd = -1;

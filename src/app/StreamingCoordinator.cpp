@@ -127,7 +127,7 @@ void StreamingCoordinator::selectSource()
 
 void StreamingCoordinator::startStreaming(std::string host, bool audioEnabled,
                                           bool controllerEnabled, std::string mpvIpcPath, bool systemGamepads,
-                                          std::string networkAdapter)
+                                          std::string networkAdapter, DesktopForwarding desktop)
 {
     if (!sourceReady_ || controller_.running() || !resolveOutput()) {
         return;
@@ -135,8 +135,20 @@ void StreamingCoordinator::startStreaming(std::string host, bool audioEnabled,
 
     beginStreaming({
         std::move(host), audioEnabled, outputMode_, modeEpoch_,
-        controllerEnabled, std::move(mpvIpcPath), systemGamepads, std::move(networkAdapter),
+        controllerEnabled, std::move(mpvIpcPath), systemGamepads, std::move(networkAdapter), desktop,
     });
+}
+
+void StreamingCoordinator::setDesktopForwarding(DesktopForwarding settings)
+{
+    controller_.setDesktopForwarding(settings);
+    if (activeConfig_) activeConfig_->desktop = settings;
+}
+
+void StreamingCoordinator::setSystemGamepads(bool enabled)
+{
+    controller_.setSystemGamepads(enabled);
+    if (activeConfig_) activeConfig_->systemGamepads = enabled;
 }
 
 void StreamingCoordinator::beginStreaming(StreamConfig config)

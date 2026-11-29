@@ -9,10 +9,125 @@
 #include <thread>
 #include <cstring>
 #include <array>
+#include <optional>
 using namespace mistercast;
 using namespace std::chrono_literals;
-int main()
+namespace {
+struct SdlGuid { std::uint8_t data[16]; };
+
+// Keep SDL optional for the test and for the application. The two runtimes
+// have separate public ABIs, even where an exported name is the same.
+struct SdlLibrary {
+    void* handle;
+    ~SdlLibrary() { if (handle) ::dlclose(handle); }
+    template<class Function>
+    Function get(const char* symbol) const { return reinterpret_cast<Function>(::dlsym(handle, symbol)); }
+};
+
+bool testSdl(unsigned version, VirtualGamepad* pad)
 {
+    const bool modern = version == 3;
+    const SdlLibrary lib{::dlopen(modern ? "libSDL3.so.0" : "libSDL2-2.0.so.0", RTLD_NOW | RTLD_LOCAL)};
+    if (!lib.handle) {
+        std::cout << "SKIP SDL" << version << ": runtime unavailable\n";
+        return true;
+    }
+    const auto add = lib.get<int(*)(const char*)>(modern ? "SDL_AddGamepadMapping" : "SDL_GameControllerAddMapping");
+    const auto guidFromString = lib.get<SdlGuid(*)(const char*)>(modern ? "SDL_StringToGUID" : "SDL_JoystickGetGUIDFromString");
+    const auto guidToString = lib.get<void(*)(SdlGuid, char*, int)>(modern ? "SDL_GUIDToString" : "SDL_JoystickGetGUIDString");
+    const auto lookup = lib.get<char*(*)(SdlGuid)>(modern ? "SDL_GetGamepadMappingForGUID" : "SDL_GameControllerMappingForGUID");
+    const auto free = lib.get<void(*)(void*)>("SDL_free");
+    const auto quit = lib.get<void(*)()>("SDL_Quit");
+    const auto init2 = lib.get<int(*)(unsigned)>("SDL_Init");
+    const auto init3 = lib.get<bool(*)(unsigned)>("SDL_Init");
+    if (!add || !guidFromString || !guidToString || !lookup || !free || !quit || !init2) return false;
+    if (!(modern ? init3(0x2000) : init2(0x2000) == 0)) return false;
+    struct SdlQuit { void (*function)(); ~SdlQuit() { function(); } } cleanup{quit};
+
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        const auto guid = sdlGamepadGuid(slot);
+        const auto sdlGuid = guidFromString(guid.c_str());
+        for (bool analog : {false, true}) {
+            if (add(sdlGamepadMapping(slot, analog).c_str()) < 0) return false;
+            char* actual = lookup(sdlGuid);
+            if (!actual) return false;
+            const std::string mapping(actual);
+            free(actual);
+            if (mapping.find(gamepadName(slot)) == std::string::npos ||
+                mapping.find("x:b3,y:b2,") == std::string::npos ||
+                mapping.find(analog ? "righttrigger:a5," : "righttrigger:a3,") == std::string::npos) return false;
+        }
+    }
+    if (!pad) {
+        std::cout << "PASS SDL" << version << " mapping database accepts both slots and modes\n";
+        return true;
+    }
+
+    std::optional<std::uint32_t> device;
+    if (modern) {
+        const auto devices = lib.get<std::uint32_t*(*)(int*)>("SDL_GetGamepads");
+        const auto name = lib.get<const char*(*)(std::uint32_t)>("SDL_GetGamepadNameForID");
+        if (!devices || !name) return false;
+        int count = 0;
+        auto* ids = devices(&count);
+        for (int i = 0; ids && i < count; ++i)
+            if (const auto* text = name(ids[i]); text && gamepadName(0) == text) device = ids[i];
+        free(ids);
+    } else {
+        const auto count = lib.get<int(*)()>("SDL_NumJoysticks");
+        const auto name = lib.get<const char*(*)(int)>("SDL_GameControllerNameForIndex");
+        const auto isController = lib.get<int(*)(int)>("SDL_IsGameController");
+        if (!count || !name || !isController) return false;
+        for (int i = 0; i < count(); ++i)
+            if (const auto* text = name(i); isController(i) && text && gamepadName(0) == text) device = i;
+    }
+    if (!device) return false;
+    const auto guid3 = lib.get<SdlGuid(*)(std::uint32_t)>("SDL_GetJoystickGUIDForID");
+    const auto guid2 = lib.get<SdlGuid(*)(int)>("SDL_JoystickGetDeviceGUID");
+    if (!(modern ? guid3 != nullptr : guid2 != nullptr)) return false;
+    char detected[33]{};
+    guidToString(modern ? guid3(*device) : guid2(*device), detected, sizeof(detected));
+    if (detected != sdlGamepadGuid(0)) return false;
+    const auto open3 = lib.get<void*(*)(std::uint32_t)>("SDL_OpenGamepad");
+    const auto open2 = lib.get<void*(*)(int)>("SDL_GameControllerOpen");
+    const auto close = lib.get<void(*)(void*)>(modern ? "SDL_CloseGamepad" : "SDL_GameControllerClose");
+    const auto update = lib.get<void(*)()>(modern ? "SDL_UpdateGamepads" : "SDL_GameControllerUpdate");
+    const auto axis = lib.get<short(*)(void*, int)>(modern ? "SDL_GetGamepadAxis" : "SDL_GameControllerGetAxis");
+    const auto button3 = lib.get<bool(*)(void*, int)>("SDL_GetGamepadButton");
+    const auto button2 = lib.get<std::uint8_t(*)(void*, int)>("SDL_GameControllerGetButton");
+    if (!(modern ? open3 && button3 : open2 && button2) || !close || !update || !axis) return false;
+    void* controller = modern ? open3(*device) : open2(*device);
+    if (!controller) return false;
+    struct Close { void (*function)(void*); void* pointer; ~Close() { function(pointer); } } opened{close, controller};
+    const auto button = [&](int index) { return modern ? button3(controller, index) : button2(controller, index) != 0; };
+    const auto wait = [&](auto predicate) {
+        const auto until = ControllerInput::Clock::now() + 1s;
+        while (ControllerInput::Clock::now() < until) {
+            update();
+            if (predicate()) return true;
+            std::this_thread::sleep_for(5ms);
+        }
+        return false;
+    };
+    using namespace controller_button;
+    std::string error;
+    if (!pad->update({West | DPadUp, {-128, 0, 127, 0}, {64, 192}}, error) ||
+        !wait([&] { return button(2) && !button(3) && button(11) &&
+            axis(controller, 0) < 0 && axis(controller, 2) > 0 &&
+            axis(controller, 4) > 0 && axis(controller, 5) > axis(controller, 4); })) return false;
+    if (!pad->update({North, {}, {}}, error) ||
+        !wait([&] { return !button(2) && button(3) && !button(11) &&
+            axis(controller, 4) == 0 && axis(controller, 5) == 0; })) return false;
+    if (!pad->update({}, error)) return false;
+    std::cout << "PASS SDL" << version << " gamepad recognition, GUID " << detected
+              << ", West/North, hat, sticks and trigger release\n";
+    return true;
+}
+}
+int main(int argc, char** argv)
+{
+    if (argc == 2 && std::string_view(argv[1]) == "--sdl-mapping-only")
+        return testSdl(2, nullptr) && testSdl(3, nullptr) ? 0 : 1;
     if (::access("/dev/uinput", W_OK) != 0) {
         std::cout << "SKIP kernel gamepad test: /dev/uinput: " << std::strerror(errno) << '\n';
         return 77;
@@ -41,7 +156,7 @@ int main()
     input_absinfo axis{};
     if (::ioctl(fd,EVIOCGNAME(sizeof(name)),name)<0 ||
         ::ioctl(fd,EVIOCGID,&id)<0 || ::ioctl(fd,EVIOCGABS(ABS_X),&axis)<0 ||
-        id.bustype!=BUS_VIRTUAL || axis.minimum!=-128 || axis.maximum!=127) return 1;
+        id.bustype!=BUS_VIRTUAL || id.vendor!=0 || id.product!=0 || axis.minimum!=-128 || axis.maximum!=127) return 1;
     for (auto code : {ABS_Z, ABS_RZ}) {
         if (::ioctl(fd,EVIOCGABS(code),&axis)<0 || axis.minimum!=0 ||
             axis.maximum!=255 || axis.value!=0) return 1;
@@ -127,5 +242,9 @@ int main()
         quit();::dlclose(sdl);
         if(!found){std::cerr<<"evdev works, SDL2 cannot detect device\n";return 1;}
     }else std::cout<<"SDL2 detection unverified: runtime not installed\n";
+    if (!testSdl(2, &pad) || !testSdl(3, &pad)) {
+        std::cerr << "SDL gamepad mapping or real event check failed\n";
+        return 1;
+    }
     std::cout<<"PASS kernel evdev create/capabilities/press/release/axes\n";
 }

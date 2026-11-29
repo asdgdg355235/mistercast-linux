@@ -1,6 +1,6 @@
 pkgname=mistercast
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Low-latency Wayland desktop streaming to Groovy_MiSTer"
 arch=('x86_64')
 url="https://github.com/iequalshane/MiSTerCast"
@@ -28,4 +28,6 @@ check() {
 
 package() {
     DESTDIR="$pkgdir" cmake --install "$srcdir/build"
+    install -Dm644 "$startdir/70-mistercast-input.rules" \
+        "$pkgdir/usr/lib/udev/rules.d/70-mistercast-input.rules"
 }

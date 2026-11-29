@@ -2,6 +2,7 @@
 
 #include "core/Modeline.h"
 #include "core/StreamTypes.h"
+#include "input/ControllerReceiver.h"
 
 #include <string>
 
@@ -16,6 +17,7 @@ struct StreamConfig {
     std::string mpvIpcPath;
     bool systemGamepads{};
     std::string networkAdapter{};
+    DesktopForwarding desktop{};
 };
 
 } // namespace mistercast

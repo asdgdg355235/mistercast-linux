@@ -26,6 +26,7 @@ class MainWindowTest final : public QObject {
 private slots:
     void resizeAndViewportProfiles();
     void networkAdapterSelection();
+    void inputSettings();
 };
 
 void MainWindowTest::resizeAndViewportProfiles()
@@ -206,6 +207,38 @@ void MainWindowTest::networkAdapterSelection()
     }
     const auto automatic = std::make_unique<MainWindow>();
     QCOMPARE(automatic->findChild<QComboBox*>("networkAdapter")->currentIndex(), 0);
+}
+
+void MainWindowTest::inputSettings()
+{
+    QTemporaryDir state;
+    QVERIFY(state.isValid());
+    QCoreApplication::setOrganizationName("MiSTerCast-Test");
+    QCoreApplication::setApplicationName("MainWindowTest");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, state.path());
+    QSettings settings;
+    settings.setValue("systemGamepads", true);
+    settings.setValue("gamepadSlots", 2);
+    {
+        auto window = std::make_unique<MainWindow>();
+        auto* gamepad = window->findChild<QCheckBox*>("systemGamepads");
+        auto* keyboard = window->findChild<QCheckBox*>("forwardKeyboard");
+        auto* mouse = window->findChild<QCheckBox*>("forwardMouse");
+        auto* sensitivity = window->findChild<QSpinBox*>("mouseSensitivity");
+        QVERIFY(gamepad && keyboard && mouse && sensitivity);
+        QVERIFY(gamepad->isChecked() && !keyboard->isChecked() && !mouse->isChecked());
+        QCOMPARE(sensitivity->value(), 100);
+        keyboard->setChecked(true);
+        mouse->setChecked(true);
+        QVERIFY(gamepad->isChecked());
+        sensitivity->setValue(155);
+    }
+    auto restored = std::make_unique<MainWindow>();
+    QVERIFY(restored->findChild<QCheckBox*>("forwardKeyboard")->isChecked());
+    QVERIFY(restored->findChild<QCheckBox*>("forwardMouse")->isChecked());
+    QCOMPARE(restored->findChild<QSpinBox*>("mouseSensitivity")->value(), 155);
+    QCOMPARE(QSettings().value("gamepadSlots").toInt(), 2);
 }
 
 QTEST_MAIN(MainWindowTest)

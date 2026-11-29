@@ -40,19 +40,23 @@ bool StreamController::start(StreamConfig config)
     session_ = std::make_unique<StreamSession>(
         mailbox_, audioCapture_, std::move(config));
     session_->prepareInput = [this, generation, inputConfig](const UdpRoute& route, std::string& error) {
-        if (!inputConfig.controllerEnabled && !inputConfig.systemGamepads) return true;
+        if (!inputConfig.controllerEnabled && !inputConfig.systemGamepads && !inputConfig.desktop.enabled()) return true;
         const auto report = [this, generation](const std::string& message) {
             QMetaObject::invokeMethod(this, [this, generation, message] {
                 if (generation == sessionGeneration_) emit warning(QString::fromStdString(message));
             }, Qt::QueuedConnection);
         };
         const auto* explicitRoute = route.adapter.empty() ? nullptr : &route;
-        if (controllerInput_.start(inputConfig.host, inputConfig.mpvIpcPath, report, error,
+        if (inputConfig.controllerEnabled && inputConfig.desktop.enabled() && inputConfig.mpvIpcPath.empty())
+            report("mpv IPC requires an absolute socket path shorter than 108 bytes");
+        if (controllerInput_.start(inputConfig.host,
+                inputConfig.controllerEnabled ? inputConfig.mpvIpcPath : std::string{}, report, error,
                 ControllerReceiver::Port, inputConfig.systemGamepads, inputConfig.modeline.cadenceHz(),
-                explicitRoute)) return true;
+                explicitRoute, inputConfig.desktop)) return true;
 
         if (explicitRoute) {
-            error = "Controller forwarding on " + route.adapter + " failed. " + error;
+            error = std::string(inputConfig.desktop.enabled() ? "Input" : "Controller") +
+                    " forwarding on " + route.adapter + " failed. " + error;
             return false;
         }
         report(error);

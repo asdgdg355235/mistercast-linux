@@ -1,5 +1,6 @@
 #include "input/VirtualGamepad.h"
 #include "input/ControllerReceiver.h"
+#include "input/Ps2Input.h"
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -24,7 +25,7 @@ void check(bool value, const char* what) { if (!value) throw std::runtime_error(
 struct Device {
     uinput_setup setup{};
     std::map<int, input_absinfo> axes;
-    std::vector<int> keys, types;
+    std::vector<int> keys, types, relative;
     std::vector<input_event> events;
     bool created{}, destroyed{};
 };
@@ -32,8 +33,11 @@ std::mutex mutex;
 std::condition_variable changed;
 std::map<int, Device> devices;
 int nextFd = 100000;
-bool failOpen{}, failWrite{};
+bool failOpen{}, failWrite{}, shortWrite{};
 std::vector<std::string> messages;
+thread_local ControllerInput::Clock::time_point datagramReceived;
+std::vector<long long> motionLatencyNs;
+bool measureMotion{};
 bool hasEvent(const std::vector<input_event>& events, int type, int code, int value)
 {
     for (auto& e : events) if (e.type == type && e.code == code && e.value == value) return true;
@@ -320,11 +324,192 @@ void receiver()
     }
     ::close(server);
 }
+void desktopKernelApi()
+{
+    VirtualDesktopInput keyboard(VirtualDesktopInput::Kind::Keyboard);
+    VirtualDesktopInput mouse(VirtualDesktopInput::Kind::Mouse);
+    std::string error;
+    failOpen = true;
+    check(!keyboard.create(error) && !keyboard.exists() && error.find("/dev/uinput") != std::string::npos,
+        "desktop input permission failure");
+    failOpen = false;
+    const int keyboardFd = nextFd;
+    check(keyboard.create(error), "create keyboard");
+    KeyboardBitmap keys{};
+    keys[0] = 1 << 4;
+    check(keyboard.update(keys, error), "keyboard down");
+    keys[0] |= 1 << 5;
+    shortWrite = true;
+    check(!keyboard.update(keys, error) && !keyboard.exists() && devices.at(keyboardFd).destroyed,
+        "partially written keyboard frame destroys the device");
+    shortWrite = false;
+
+    const int mouseFd = nextFd;
+    check(mouse.create(error), "create mouse");
+    const MouseSnapshot movement{.x = 1, .y = -1, .oneShot = true};
+    check(mouse.update(movement, 50, error), "sub-unit mouse delta");
+    check(devices.at(mouseFd).events.empty(), "fractional counts carry over");
+    check(mouse.update(movement, 50, error), "repeat movement at half sensitivity");
+    const auto& events = devices.at(mouseFd).events;
+    check(hasEvent(events, EV_REL, REL_X, 1) && hasEvent(events, EV_REL, REL_Y, -1),
+        "scaled signed mouse movement");
+    mouse.close();
+}
+
+void mixedInput()
+{
+    const int server = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    check(server >= 0, "mixed UDP socket");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    check(::bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "mixed UDP bind");
+    socklen_t length = sizeof(address);
+    check(::getsockname(server, reinterpret_cast<sockaddr*>(&address), &length) == 0, "mixed endpoint");
+    ControllerReceiver receiver;
+    const int first = nextFd;
+    auto report = [](const std::string& message) {
+        std::lock_guard lock(mutex);
+        messages.push_back(message);
+        changed.notify_all();
+    };
+    std::string error;
+    // Faster synthetic cadence gives a 1.24 s corrected PS/2 watchdog.
+    check(receiver.start("127.0.0.1", "", report, error, ntohs(address.sin_port), true,
+                         1000., nullptr, {true, false, 100}), "start mixed receiver");
+    sockaddr_in client{};
+    pollfd pending{server, POLLIN, 0};
+    check(::poll(&pending, 1, 1000) > 0, "mixed registration");
+    std::array<std::uint8_t, 5> registration{};
+    check(::recvfrom(server, registration.data(), registration.size(), 0,
+                     reinterpret_cast<sockaddr*>(&client), &length) == 5 &&
+        registration == TriggerRegistration, "single shared registration");
+    const auto send = [&](const auto& bytes) {
+        check(::sendto(server, bytes.data(), bytes.size(), 0,
+            reinterpret_cast<sockaddr*>(&client), length) == static_cast<ssize_t>(bytes.size()), "send mixed fixture");
+    };
+    const auto waitFor = [&](auto predicate, const char* description) {
+        std::unique_lock lock(mutex);
+        check(changed.wait_for(lock, 4s, predicate), description);
+    };
+    receiver.activate();
+    send(triggerWire(1000, 1, 0x1010, 0x2020, {55, 0, 0, 89}));
+    waitFor([&]{ return devices.count(first + 1) && hasEvent(devices.at(first+1).events, EV_ABS, ABS_RZ, 89); },
+        "both controller slots are active");
+    const int keyboard = first + 2, mouse = first + 3;
+    std::array<std::uint8_t, 41> ps2{};
+    ps2[4] = 1;
+    ps2[5] = 1 << 4;   // A
+    ps2[33] = 1;       // Left Ctrl, scancode 224
+    ps2[36] = 0x80;
+    ps2[37] = 0x19;    // Left button and negative X
+    ps2[38] = 251;
+    ps2[39] = 2;
+    ps2[40] = 255;
+    send(ps2);
+    waitFor([&]{ return devices.count(keyboard) && hasEvent(devices.at(keyboard).events, EV_KEY, KEY_LEFTCTRL, 1); },
+        "keyboard independent while mouse disabled");
+    {
+        std::lock_guard lock(mutex);
+        check(nextFd == mouse, "disabled mouse creates no device");
+        check(hasEvent(devices.at(keyboard).events, EV_KEY, KEY_A, 1), "keyboard combination");
+        check(std::ranges::find(devices.at(keyboard).types, EV_REP) != devices.at(keyboard).types.end(),
+            "keyboard repeat capability");
+    }
+    receiver.setDesktopForwarding({true, true, 100});
+    waitFor([&]{ return devices.count(mouse) && hasEvent(devices.at(mouse).events, EV_KEY, BTN_LEFT, 1); },
+        "live mouse enable restores button snapshot");
+    {
+        std::lock_guard lock(mutex);
+        check(devices.at(mouse).relative == std::vector<int>{REL_X, REL_Y, REL_WHEEL}, "mouse capabilities");
+        check(!hasEvent(devices.at(mouse).events, EV_REL, REL_X, -5), "live enable cannot replay old movement");
+    }
+    ps2[4] = 2;
+    send(ps2);
+    send(ps2);                        // Duplicate datagram.
+    ps2[4] = 3;
+    send(ps2);                        // New event with identical deltas.
+    ps2[4] = 2;
+    ps2[38] = 240;
+    send(ps2);                        // Stale datagram with changed delta.
+    ps2[4] = 4;
+    ps2[5] = 0;
+    ps2[37] = 9;
+    ps2[38] = ps2[39] = ps2[40] = 0;
+    send(ps2);                        // Keyboard and keepalive snapshots have no relative deltas.
+    waitFor([&]{ return hasEvent(devices.at(keyboard).events, EV_KEY, KEY_A, 0); }, "keyboard release");
+    {
+        std::lock_guard lock(mutex);
+        const auto& events = devices.at(mouse).events;
+        check(std::ranges::count_if(events, [](auto event) { return event.type == EV_REL && event.code == REL_X; }) == 2 &&
+            hasEvent(events, EV_REL, REL_X, -5) && hasEvent(events, EV_REL, REL_Y, -2) &&
+            hasEvent(events, EV_REL, REL_WHEEL, -1), "each fresh mouse event delivered exactly once");
+        measureMotion = true;
+        motionLatencyNs.clear();
+    }
+    // Arrival to event write entry, using real loopback UDP and mocked uinput.
+    constexpr long long samples = 200;
+    for (long long i = 1; i <= samples; ++i) {
+        ps2[0] = static_cast<std::uint8_t>(i);
+        ps2[4] = 1;
+        ps2[38] = 1;
+        send(ps2);
+        waitFor([&]{ return std::ssize(motionLatencyNs) >= i; }, "latency sample missing");
+    }
+    {
+        std::lock_guard lock(mutex);
+        measureMotion = false;
+        std::ranges::sort(motionLatencyNs);
+        const auto percentile = [](long long percent) {
+            return motionLatencyNs[(samples * percent + 99) / 100 - 1] / 1000.0;
+        };
+        std::cout << "UDP receive to mocked uinput write, " << samples << " mouse events, us: median="
+                  << percentile(50) << " p95=" << percentile(95) << " p99=" << percentile(99) << '\n';
+    }
+    waitFor([&]{ return devices.at(mouse).destroyed && devices.at(keyboard).destroyed; }, "independent PS/2 watchdog");
+    {
+        std::lock_guard lock(mutex);
+        check(!devices.at(first).destroyed && !devices.at(first+1).destroyed, "PS/2 timeout preserves gamepad state");
+        check(hasEvent(devices.at(keyboard).events, EV_KEY, KEY_LEFTCTRL, 0) &&
+            hasEvent(devices.at(mouse).events, EV_KEY, BTN_LEFT, 0), "PS/2 watchdog releases both devices");
+    }
+    ps2[0] = 0;                      // Sender restarted.
+    ps2[36] = 0;                     // Legacy motion is ambiguous, buttons remain valid.
+    ps2[37] = 10;
+    ps2[38] = 35;
+    send(ps2);
+    waitFor([&]{ return devices.count(mouse + 2) && hasEvent(devices.at(mouse+2).events, EV_KEY, BTN_RIGHT, 1); },
+        "legacy buttons survive sender restart");
+    {
+        std::lock_guard lock(mutex);
+        check(!hasEvent(devices.at(mouse+2).events, EV_REL, REL_X, 35), "legacy stale deltas are never forwarded");
+    }
+    receiver.setDesktopForwarding({false, false, 100});
+    receiver.setSystemGamepads(false);
+    waitFor([&]{ return devices.at(mouse + 2).destroyed && devices.at(first).destroyed && devices.at(first+1).destroyed; },
+        "live disable releases all virtual devices");
+    {
+        std::lock_guard lock(mutex);
+        check(hasEvent(devices.at(mouse+2).events, EV_KEY, BTN_RIGHT, 0) &&
+              hasEvent(devices.at(first).events, EV_ABS, ABS_Z, 0) &&
+              hasEvent(devices.at(first+1).events, EV_ABS, ABS_RZ, 0), "live disable neutralizes controls");
+    }
+    receiver.stop();
+    ::close(server);
+}
+
 }
 extern "C" int __real_open(const char*,int,...);
 extern "C" int __real_close(int);
 extern "C" ssize_t __real_write(int,const void*,size_t);
 extern "C" int __real_ioctl(int,unsigned long,...);
+extern "C" ssize_t __real_recvfrom(int,void*,size_t,int,sockaddr*,socklen_t*);
+extern "C" ssize_t __wrap_recvfrom(int fd, void* buf, size_t size, int flags, sockaddr* peer, socklen_t* length)
+{
+    const auto count = __real_recvfrom(fd, buf, size, flags, peer, length);
+    if (count > 0) datagramReceived = ControllerInput::Clock::now();
+    return count;
+}
 extern "C" int __wrap_open(const char* path,int flags,...)
 {
     if(std::strcmp(path,"/dev/uinput")) {
@@ -348,6 +533,7 @@ extern "C" int __wrap_ioctl(int fd,unsigned long request,...)
     std::lock_guard lock(mutex);auto& d=devices.at(fd);
     if(request==UI_SET_EVBIT)d.types.push_back(va_arg(args,int));
     else if(request==UI_SET_KEYBIT)d.keys.push_back(va_arg(args,int));
+    else if(request==UI_SET_RELBIT)d.relative.push_back(va_arg(args,int));
     else if(request==UI_DEV_SETUP)d.setup=*va_arg(args,uinput_setup*);
     else if(request==UI_ABS_SETUP){auto* a=va_arg(args,uinput_abs_setup*);d.axes[a->code]=a->absinfo;}
     else if(request==UI_DEV_CREATE)d.created=true;
@@ -358,14 +544,19 @@ extern "C" int __wrap_ioctl(int fd,unsigned long request,...)
 extern "C" ssize_t __wrap_write(int fd,const void* bytes,size_t size)
 {
     if(fd<100000)return __real_write(fd,bytes,size);
+    const auto writeStart = ControllerInput::Clock::now();
     std::lock_guard lock(mutex);
     if(failWrite){errno=EIO;return -1;}
+    if(shortWrite){shortWrite=false;return sizeof(input_event);}
     auto* e=static_cast<const input_event*>(bytes);
+    if (measureMotion && std::ranges::any_of(std::span(e, size/sizeof(input_event)),
+            [](auto ev) { return ev.type == EV_REL && ev.code == REL_X && ev.value == 1; }))
+        motionLatencyNs.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(writeStart - datagramReceived).count());
     devices.at(fd).events.insert(devices.at(fd).events.end(),e,e+size/sizeof(input_event));
     changed.notify_all();return size;
 }
 int main()
 {
-    try {unit();kernelApi();allButtonBindings();receiver();std::cout<<"PASS packet/state, uinput syscall harness, UDP receiver and repeated sessions\n";}
+    try {unit();kernelApi();allButtonBindings();desktopKernelApi();receiver();mixedInput();std::cout<<"PASS packet/state, uinput syscall harness, UDP receiver and repeated sessions\n";}
     catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}
 }

@@ -88,7 +88,9 @@ void decodeAndState()
     const auto t = ControllerInput::Clock::now();
     for (unsigned controller = 0; controller < 2; ++controller) {
         for (std::size_t i = 0; i < masks.size(); ++i) {
-            ControllerInput input;
+            static_assert(controller_button::South == 0x10 && controller_button::West == 0x40 &&
+        controller_button::North == 0x80 && controller_button::LeftShoulder == 0x400);
+    ControllerInput input;
             auto p = *decodeControllerPacket(packet(1, 1, controller == 0 ? masks[i] : 0,
                                                    controller == 1 ? masks[i] : 0));
             std::vector<A> actions;
@@ -112,41 +114,41 @@ void decodeAndState()
     }
     ControllerInput input;
     std::vector<A> actions;
-    input.update({100, 2, {Button1 | Right, Button1 | Up}}, t, actions);
+    input.update({100, 2, {South | DPadRight, South | DPadUp}}, t, actions);
     check(actions == std::vector{A::Pause, A::SeekForward, A::VolumeUp}, "simultaneous actions/coalescing");
     actions.clear();
     check(!input.update({99, 255, {}}, t + 10ms, actions), "old frame");
     check(!input.update({100, 1, {}}, t + 10ms, actions), "old order");
     check(!input.update({100 + 0x80000000u, 3, {}}, t + 10ms, actions), "ambiguous half-range frame");
-    input.update({100, 3, {0, Button1 | Up}}, t + 20ms, actions);
-    check(input.held()[0] == 0 && input.held()[1] == (Button1 | Up), "independent state");
+    input.update({100, 3, {0, South | DPadUp}}, t + 20ms, actions);
+    check(input.held()[0] == 0 && input.held()[1] == (South | DPadUp), "independent state");
     check(actions.empty(), "overlapping pause retrigger");
     check(input.tick(t + 400ms) == std::vector{A::VolumeUp}, "release one controller leaves other held");
     check(input.tick(t + 10s) == std::vector{A::VolumeUp}, "catch-up burst or premature idle timeout");
     check(input.tick(t + 61s).empty() && input.held() == std::array<std::uint16_t, 2>{}, "timeout releases");
-    input.update({1, 1, {Button1 | Right, 0}}, t + 62s, actions);
+    input.update({1, 1, {South | DPadRight, 0}}, t + 62s, actions);
     check(actions.empty() && input.tick(t + 63s).empty(), "reconnection must release held buttons");
     input.update({1, 2, {}}, t + 63s, actions);
-    input.update({1, 3, {Button1, 0}}, t + 64s, actions);
+    input.update({1, 3, {South, 0}}, t + 64s, actions);
     check(actions == std::vector{A::Pause}, "reconnection rearm");
     input.reset(); actions.clear();
-    input.update({0xffffffff, 255, {Right, 0}}, t, actions);
+    input.update({0xffffffff, 255, {DPadRight, 0}}, t, actions);
     actions.clear();
     check(input.update({0, 0, {}}, t + 1ms, actions), "frame rollover");
     input.update({0, 1, {0x3e0, 0xf000}}, t + 2ms, actions);
     check(actions.empty(), "unbound inputs generate actions");
     input.reset();
-    input.update({0, 0, {Button1, 0}}, t, actions);
+    input.update({0, 0, {South, 0}}, t, actions);
     check(actions == std::vector{A::Pause}, "session reset accepts initial sequence");
     input.reset(); actions.clear();
-    input.update({1, 1, {Right, 0}}, t, actions);
+    input.update({1, 1, {DPadRight, 0}}, t, actions);
     input.suppressHeld();
     check(input.tick(t + 500ms).empty(), "pending IPC must not replay held input");
     actions.clear();
-    input.update({1, 2, {Right, 0}}, t + 501ms, actions);
+    input.update({1, 2, {DPadRight, 0}}, t + 501ms, actions);
     check(actions.empty(), "suppression must survive unchanged state");
     input.update({1, 3, {}}, t + 502ms, actions);
-    input.update({1, 4, {Right, 0}}, t + 503ms, actions);
+    input.update({1, 4, {DPadRight, 0}}, t + 503ms, actions);
     check(actions == std::vector{A::SeekForward}, "release must rearm suppressed input");
 }
 struct Server {
@@ -263,17 +265,17 @@ void receiverTests()
         check(receiver.start("127.0.0.1", mpv.path, warn, error, mister.port), "receiver startup");
         mister.registration();
         Fd client{mpv.accept()};
-        mister.send(packet(1, 1, Button1, 0));
+        mister.send(packet(1, 1, South, 0));
         check(!readable(client.value, 50), "commands before streaming activation");
         receiver.activate();
         // Neutral state releases the pre-activation press without firing it.
         mister.send(packet(2, 1, 0, 0));
-        mister.send(packet(3, 1, 0, Button1, 17));
+        mister.send(packet(3, 1, 0, South, 17));
         auto command = readLine(client.value);
         check(command.find(std::string(mpvCommand(A::Pause))) != std::string::npos, "controller 2 IPC action");
         writeText(client.value, "{\"request_id\":1,\"error\":\"success\"}\n");
-        mister.send(packet(3, 1, 0, Button1));
-        mister.send(packet(4, 1, 0, Button1));
+        mister.send(packet(3, 1, 0, South));
+        mister.send(packet(4, 1, 0, South));
         mister.send(packet(2, 200, LeftShoulder, 0));
         mister.send(packet(5, 1, LeftShoulder, 0, 18));
         check(!readable(client.value, 50), "duplicate, stale or malformed action");
@@ -282,7 +284,7 @@ void receiverTests()
         impostor.send(packet(1000, 1, LeftShoulder, 0));
         check(!readable(client.value, 50), "unexpected sender accepted");
         mister.send(packet(5, 1, 0, 0));
-        mister.send(packet(6, 1, Right, 0));
+        mister.send(packet(6, 1, DPadRight, 0));
         command = readLine(client.value);
         check(command.find(std::string(mpvCommand(A::SeekForward))) != std::string::npos, "seek press");
         writeText(client.value, "{\"request_id\":2,\"error\":\"success\"}\n");
@@ -309,7 +311,7 @@ void receiverTests()
     check(receiver.start("127.0.0.1", mpv.directory + "/missing.sock", warn, error, mister.port), "missing mpv receiver startup");
     mister.registration();
     receiver.activate();
-    mister.send(packet(1, 1, Right, 0));
+    mister.send(packet(1, 1, DPadRight, 0));
     check(!readable(mpv.fd.value, 100), "connected to wrong socket");
     receiver.stop();
     std::lock_guard lock(mutex);
